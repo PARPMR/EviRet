@@ -1,0 +1,8 @@
+{
+  "seed": 42,
+  "calibration_devices": 0,
+  "train_ratio": 0.7,
+  "val_ratio": 0.1,
+  "test_ratio": 0.2,
+  "no_shuffle_split": false
+}

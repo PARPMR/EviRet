@@ -1,0 +1,16 @@
+{
+  "feature_dir": "hi_net_outputs/CFP_HI_dense/seed_{seed}/hi_features",
+  "feature_pattern": "*_hi_prior.npz",
+  "seq_len": 384,
+  "label_len": 96,
+  "pred_len": 128,
+  "stride": 16,
+  "train_stride": null,
+  "val_stride": null,
+  "calibration_stride": null,
+  "test_stride": null,
+  "target_indices": "0,1,2,3",
+  "time_norm_h": null,
+  "hazard_bins": 64,
+  "hazard_bin_width_h": 20.0
+}

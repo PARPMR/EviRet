@@ -1,0 +1,8 @@
+{
+  "basis_width": 12,
+  "ridge": 1.0,
+  "meta_epochs": 15,
+  "meta_lr": 0.002,
+  "adapter_lr": 0.001,
+  "hidden_lr": 0.0005
+}
