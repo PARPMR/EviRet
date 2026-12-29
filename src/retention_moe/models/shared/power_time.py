@@ -2,7 +2,7 @@
 import numpy as np
 import torch
 
-from retention_moe.statistics.gamma_clock import ConditionalGamma
+from retention_moe.models.shared.gamma_process import batch_gamma as batch_gamma  # Legacy import path
 
 
 class _GammaLikelihood(torch.autograd.Function):
@@ -23,13 +23,6 @@ class _GammaLikelihood(torch.autograd.Function):
         after = ctx.gamma.score_terms(ctx.time * np.exp(step))[1:]
         slopes = (np.stack(after) - np.stack(before)) / (2 * step)
         return (grad * grad.new_tensor(slopes)).sum(0), None
-
-
-def batch_gamma(params):
-    """Reassemble a batch of distinct leave-one-out clocks with common quadrature nodes."""
-    arrays = {key: value.numpy() for key, value in params.items()}
-    return ConditionalGamma(arrays["rate"], arrays["gap"], arrays["growth"][:, None],
-                            arrays["scale"][:, None], arrays["weights"][0])
 
 
 class PowerTime:

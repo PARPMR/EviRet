@@ -23,8 +23,9 @@ from retention_moe.models.retnet.RetNet_encdec2 import (
     RetNetEncoderLayer,
 )
 from retention_moe.models.retnet.task_grouped import GatedLifetime, TaskGrouped
+from retention_moe.models.shared.gamma_process import GammaProcess, batch_gamma
 from retention_moe.models.shared.lifetime_heads import LifetimeOutputHeads, TRAJECTORY_LOGVAR_LIMITS
-from retention_moe.models.shared.power_time import PowerTime, batch_gamma
+from retention_moe.models.shared.power_time import PowerTime
 from retention_moe.models.shared.rul_cdf import distribution_scores, mixture_weights, summarize_cdf
 from retention_moe.models.shared.weibull import WeibullLifetime
 
@@ -413,6 +414,32 @@ class N4A2B(N4A1):
     @staticmethod
     def scores(outputs, batch):
         return outputs["distribution"].scores(batch["rul"], batch["known"], batch_gamma(batch["gamma"]))
+
+
+class N4A2C(N4A1):
+    """Correct the future conditional Gamma rate and scale at the prediction anchor."""
+
+    def __init__(self, trajectory, cfg, grid, edge_indices):
+        super().__init__(trajectory, cfg, grid, edge_indices)
+        self.rate_only = cfg.rate_only
+        self.variant = "A2C-rate" if self.rate_only else "A2C"
+        if self.rate_only:
+            self.lifetime.readouts[1].requires_grad_(False)
+
+    def forward(self, batch, *, statistical_only=False, summarize=True):
+        outputs = self.corrections(batch, statistical_only)
+        if self.rate_only:
+            outputs["c"] = torch.zeros_like(outputs["a"])
+        dist = GammaProcess(self.grid, batch_gamma(batch["gamma"]), outputs["a"], outputs["c"],
+                            base=batch["base"] if statistical_only else None)
+        outputs["distribution"] = dist
+        if summarize:
+            outputs.update(dist.summarize(self.edge_indices, self.levels))
+        return outputs
+
+    @staticmethod
+    def scores(outputs, batch):
+        return outputs["distribution"].scores(batch["rul"], batch["known"])
 
 
 if __name__ == '__main__':

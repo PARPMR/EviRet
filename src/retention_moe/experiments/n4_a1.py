@@ -17,7 +17,7 @@ from retention_moe.data.n4_a1 import LifetimeWindows, fit_folds, integration_gri
 from retention_moe.data.retnet_dataset import build_dataloaders
 from retention_moe.experiments.exp_retnet import ExpRetNet
 from retention_moe.models.retnet.adaptation import observed_history
-from retention_moe.models.retnet.model import FrozenTrajectory, N4A1, N4A2B
+from retention_moe.models.retnet.model import FrozenTrajectory, N4A1, N4A2B, N4A2C
 from retention_moe.training.optimization import move_batch_to_device, save_json, set_seed
 from retention_moe.training.taskwise import train_n4_lifetime
 from retention_moe.visualization.n4_a1 import plot_run
@@ -111,6 +111,8 @@ def evaluate(archive, fusion, model, windows, cfg, directory, stats, fits=None):
                 raise FloatingPointError(f"{name} {variant}: non-finite predictions or scores.")
             if calibrating:
                 sample = {key: pred[key] for key in ("anchor_index", "rul", "known", "rul_quantiles")}
+                if isinstance(model, N4A2C) and variant == model.variant:
+                    sample.update(a=pred["a"], c=pred["c"])
                 calibration[variant].append(sample)
                 np.savez_compressed(directory / f"{name}_{variant}.npz", **sample)
                 continue
@@ -125,6 +127,8 @@ def evaluate(archive, fusion, model, windows, cfg, directory, stats, fits=None):
                                  trained if variant == model.variant else 0, latency)
             if fits is not None:
                 row.update(trajectory_metrics, rul_offset_h=expansion, **rul_metrics(pred))
+                if isinstance(model, N4A2C):
+                    row["abs_bias_h"] = abs(row["bias_h"])
             summaries.append(row)
         print(f"{directory.name} {name}: {len(indices)} matched anchors", flush=True)
     if calibrating:
@@ -174,8 +178,8 @@ def run_experiment(root, directory, seed, device, smoke, settings, command, *, m
     grid, edge_indices = integration_grid(cfg)
     set_seed(cfg.train_seed)
     model = model_class(trajectory, cfg, grid, edge_indices).to(archive.device)
-    a2b = isinstance(model, N4A2B)
-    if a2b:
+    use_cqr = isinstance(model, (N4A2B, N4A2C))
+    if use_cqr:
         config["variant"] = model.variant
         split = archive.split_info["device_split"]
         loader = archive.calibration_loader
@@ -189,13 +193,13 @@ def run_experiment(root, directory, seed, device, smoke, settings, command, *, m
     def windows(role):
         dataset = getattr(archive, role + "_loader").dataset
         return LifetimeWindows(dataset, role, cfg, schema, fractions, folds, grid, cache / role,
-                               quick=smoke == "quick", beta_cache=not a2b)
+                               quick=smoke == "quick", beta_cache=not use_cqr)
 
     train, val = windows("train"), windows("val")
     print(f"Training on {len(train)} anchors, validating on {len(val)}", flush=True)
     train_n4_lifetime(model, train, val, cfg, directory)
     fits = None
-    if a2b:
+    if use_cqr:
         fits = evaluate(archive, fusion, model, windows("calibration"), cfg, directory / "calibration", folds[None])
         save_json(directory / "interval_calibration.json", dict(
             calibration_devices=split["calibration"], feature_export_id=archive.split_info["feature_export_id"],

@@ -12,7 +12,7 @@ def check_calibration_devices(split, devices):
     ids = set(split.get("calibration", []))
     other = set(split["train"] + split["val"] + split["test"])
     if len(ids) != 2 or ids & other or set(devices) != ids:
-        raise ValueError("N4-A2B requires exactly two independent calibration devices.")
+        raise ValueError("Window CQR requires exactly two independent calibration devices.")
 
 
 def fit_cqr(predictions, levels):
@@ -46,27 +46,34 @@ def rul_metrics(pred):
     return result
 
 
-def _matched_a1(folder, old, role, variant):
-    """Add raw archived A1 results only after checking provenance and every paired anchor."""
+def matched_model(folder, old, role, variant, archived):
+    """Include archived results only after checking provenance and every paired anchor."""
     def split_info(path):
         return json.loads((path / "A0" / "split_info.json").read_text(encoding="utf-8"))
 
     now, previous = split_info(folder), split_info(old)
     if any(now[k] != previous[k] for k in ("device_split", "feature_export_id")):
-        raise ValueError(f"{old}: A1 split or feature export differs.")
+        raise ValueError(f"{old}: {archived} split or feature export differs.")
     rows = pd.read_csv(old / role / "devices.csv")
-    rows = rows[rows.variant == "A1"].set_index("device")
+    rows = rows[rows.variant == archived].set_index("device", verify_integrity=True)
     current = pd.read_csv(folder / role / "devices.csv")
-    current = current[current.variant == variant].set_index("device")
-    for name in now["device_split"][role]:
-        with np.load(old / role / f"{name}_A1.npz") as a1, np.load(folder / role / f"{name}_{variant}.npz") as pred:
+    current = current[current.variant == variant].set_index("device", verify_integrity=True)
+    devices = now["device_split"][role]
+    if set(rows.index) != set(devices) or set(current.index) != set(devices):
+        raise ValueError(f"{role}: incomplete device comparison for {archived} and {variant}.")
+    for name in devices:
+        saved = old / role / f"{name}_{archived}.npz"
+        with np.load(saved) as prior, np.load(folder / role / f"{name}_{variant}.npz") as pred:
             for key in ("anchor_index", "anchor_time_h", "known", "rul"):
-                np.testing.assert_array_equal(a1[key], pred[key], err_msg=f"{name}: unmatched {key}")
-            np.testing.assert_allclose(a1["forecast_mu"], pred["forecast_mu"], atol=1e-4, rtol=1e-4)
-            for key, value in rul_metrics(a1).items():
+                np.testing.assert_array_equal(prior[key], pred[key], err_msg=f"{name}: unmatched {key}")
+            np.testing.assert_allclose(prior["forecast_mu"], pred["forecast_mu"], atol=1e-4, rtol=1e-4)
+            for key, value in rul_metrics(prior).items():
                 rows.loc[name, key] = value
-            for key in ("trajectory_rmse", "trajectory_mae"):
-                rows.loc[name, key] = current.loc[name, key]
+            if archived == "A1":
+                for key in ("trajectory_rmse", "trajectory_mae"):
+                    rows.loc[name, key] = current.loc[name, key]
+    if archived == "A2B":
+        rows["abs_bias_h"] = rows["bias_h"].abs()
     return rows.drop(columns=["anchors", "late_anchors"]).groupby(["seed", "variant"], as_index=False).mean()
 
 
@@ -88,7 +95,7 @@ def summarize_seeds(root, seeds, a1_root=None):
                 raise ValueError(f"Incomplete {role} comparison for seed {seed}.")
             results.append(table)
             if a1_root is not None:
-                results.append(_matched_a1(folder, a1_root / folder.name, role, variant))
+                results.append(matched_model(folder, a1_root / folder.name, role, variant, "A1"))
     for role, results in tables.items():
         output = root / role
         output.mkdir(exist_ok=True)

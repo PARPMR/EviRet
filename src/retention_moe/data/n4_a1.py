@@ -41,12 +41,8 @@ class Statistics:
         history = self.bfre.filter(data)
         conditional = self.clock.condition(data.time, history, anchors, schema.criterion_indices,
                                            cfg.quadrature_nodes)
-        base = conditional.cdf(grid)
-        if (not np.isfinite(base).all() or (np.diff(base) < -1e-10).any()
-                or (base[:, 0] > 1e-10).any() or (base[:, -1] < 1 - 1e-9).any()):
-            raise ValueError(f"{data.name}: invalid or truncated Gamma CDF. Check clock and grid.")
-        base[:, 0], base[:, -1] = 0., 1.
-        return history.features[:, :len(schema.candidates)], np.maximum.accumulate(base, axis=1), conditional
+        base = conditional.integration_cdf(grid)
+        return history.features[:, :len(schema.candidates)], base, conditional
 
 
 def fit_folds(train, schema, fractions, directory):
@@ -109,7 +105,7 @@ class LifetimeWindows(Dataset):
             if beta_cache:
                 terms = scoring_cache(conditional, grid, base, y, known)
             else:
-                # The inverse scoring time changes on every optimizer step.
+                # A2B changes the query time and A2C changes the clock at every step.
                 terms = dict(rul=y, known=known, **vars(conditional))
             np.savez(directory / f"{name}.npz", training_ids=stats.training_ids, features=features,
                      anchors=anchors, base=base, **terms)

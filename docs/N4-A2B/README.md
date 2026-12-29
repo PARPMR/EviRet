@@ -36,6 +36,20 @@ python src/run_n4_a2b.py --seed 42 --device cuda:0 --smoke --output-root runs/N4
 
 ## 正式训练
 
+### 分阶段配置
+
+CFP-HI、轨迹分支和寿命分支可以分别设置网络容量与训练超参数。当前 A2B 入口仅训练寿命分支。
+
+| 模块 | 参数在哪里设置 | A2B 如何使用 |
+| --- | --- | --- |
+| CFP-HI | 上游特征生成阶段的 [TrainableHIPriorNet 和 train_hi_net](../../src/retention_moe/cfp_hi/features.py)，可单独设置 `hidden_dim` 等参数 | 读取已导出的特征包。调整上游网络后需要重新导出特征，并使用与新导出 ID 匹配的轨迹权重和时间适配器 |
+| 轨迹分支 | `configs/seed_<编号>.json`，当前为 512 维、8 头、编码器和解码器各 2 层、FFN 1024 | 加载并冻结 N3-A3 主干及时间适配器。改变网络结构时需先训练匹配的主干并重新拟合适配器 |
+| 寿命分支 | [configs/n4_a2b.json](../../configs/n4_a2b.json)，当前为 128 维、4 头、2 层、FFN 256 | 独立设置网络宽度、层数、学习率、批量和早停等参数，可复用已有特征及冻结权重 |
+
+寿命分支未显式指定的 `dropout`、`weight_decay` 等参数沿用对应 seed 配置。需要单独调节时，在 `n4_a2b.json` 中增加同名字段即可。比较寿命分支容量时可保持上游归档和器件划分不变，分别用不同的 `--output-root` 保存各组结果。
+
+### 单组与五组命令
+
 单组训练和 A2B-μ 消融可以分别运行。`--mean-only` 将 `c` 固定为零，保留均值修正与独立校准。两次运行各自恢复验证损失最低的权重，随后自动生成 `val/` 和 `test/` 的表格与图片。
 
 ```powershell

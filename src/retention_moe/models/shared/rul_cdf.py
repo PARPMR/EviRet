@@ -49,13 +49,17 @@ def distribution_scores(weights, terms):
 
 
 def summarize_cdf(grid, base, weights, edge_indices, levels):
-    """All RUL outputs use the same piecewise-linear predictive CDF."""
     cdf = corrected_cdf(base, weights).cummax(dim=1).values
+    return dict(summarize_grid(grid, cdf, edge_indices, levels), weights=weights)
+
+
+def summarize_grid(grid, cdf, edge_indices, levels):
+    """All RUL outputs use the same piecewise-linear predictive CDF."""
     mass = cdf.diff(dim=1)
     midpoint = (grid[1:] + grid[:-1]) * 0.5
     mean = (mass * midpoint).sum(1, keepdim=True)
     variance = (mass * ((midpoint - mean).square() + grid.diff().square() / 12)).sum(1, keepdim=True)
-    q = grid.new_tensor(levels).expand(len(base), -1).contiguous()
+    q = grid.new_tensor(levels).expand(len(cdf), -1).contiguous()
     hi = torch.searchsorted(cdf, q).clamp(1, len(grid) - 1)
     lo = hi - 1
     lower = cdf.gather(1, lo)
@@ -67,4 +71,4 @@ def summarize_cdf(grid, base, weights, edge_indices, levels):
     return dict(rul_mu=mean, rul_variance=variance, rul_logvar=variance.clamp_min(1e-15).log(),
                 rul_quantiles=quantiles, rul_interval_raw=quantiles[:, [levels.index(0.1), levels.index(0.9)]],
                 failure_cdf=failure, survival=1 - failure, failure_pmf=pmf,
-                hazard=pmf / (1 - prev).clamp_min(1e-15), weights=weights)
+                hazard=pmf / (1 - prev).clamp_min(1e-15))

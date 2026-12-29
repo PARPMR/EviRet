@@ -69,10 +69,10 @@ def summarize_seeds(root, seeds):
     write_summary(tables, root)
 
 
-def write_summary(tables, root):
+def write_summary(tables, root, *, display=("mae_h", "crps_h")):
     combined = pd.concat(tables, ignore_index=True)
     combined.to_csv(root / "per_seed.csv", index=False)
     grouped = combined.drop(columns="seed").groupby("variant", sort=False)
     summary = pd.concat([grouped.mean().add_suffix("_mean"), grouped.std(ddof=1).add_suffix("_std")], axis=1)
     summary.to_csv(root / "summary.csv")
-    print(summary[["mae_h_mean", "mae_h_std", "crps_h_mean", "crps_h_std"]])
+    print(summary[[f"{key}_{stat}" for key in display for stat in ("mean", "std")]].to_string())

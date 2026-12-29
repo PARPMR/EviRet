@@ -1,5 +1,5 @@
 """Conditional independent Gamma damage increments, mixed over one BFRE effect."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from numpy.polynomial.hermite import hermgauss
@@ -102,21 +102,39 @@ class ConditionalGamma:
     scale: np.ndarray
     weights: np.ndarray
 
+    def corrected(self, a, c):
+        """Scale the fused future clock once per anchor, across all nodes and criteria."""
+        return replace(self, rate=self.rate * np.exp(a)[..., None, None],
+                       scale=self.scale * np.exp(c)[..., None, None])
+
     def _shape(self, hours):
         return self.rate * _elapsed(self.growth, hours[:, None, None]) / self.scale
 
     def cdf(self, grid):
         """Multiply survival over K before averaging over b, in bounded chunks."""
         result = []
+        # [K] for one fitted clock or [batch, 1, K] for mixed folds and corrections.
+        growth = self.growth[..., None, :]
+        scale = self.scale[..., None, :]
+        threshold = self.gap[:, None] / scale
         for start in range(0, len(grid), 128):
             r = grid[start:start + 128, None, None]
-            shape = self.rate[:, None] * _elapsed(self.growth, r) / self.scale
-            survival = gammainc(shape, self.gap[:, None] / self.scale).prod(axis=-1)
+            shape = self.rate[:, None] * _elapsed(growth, r) / scale
+            survival = gammainc(shape, threshold).prod(axis=-1)
             result.append((1. - survival) @ self.weights)
         return np.concatenate(result, axis=1).clip(0., 1.)
 
+    def integration_cdf(self, grid):
+        """Check the actual remaining tail mass before closing the integration grid."""
+        cdf = self.cdf(grid)
+        if (not np.isfinite(cdf).all() or (np.diff(cdf) < -1e-10).any()
+                or (cdf[:, 0] > 1e-10).any() or (cdf[:, -1] < 1 - 1e-9).any()):
+            raise ValueError("Invalid or truncated Gamma CDF. Check clock and grid.")
+        cdf[:, 0], cdf[:, -1] = 0., 1.
+        return np.maximum.accumulate(cdf, axis=1)
+
     def score_terms(self, hours):
-        """Baseline CDF, log survival and log density at the exact scoring time."""
+        """CDF, log survival and log density at the exact scoring time."""
         def log_survival(r):
             return _log_lower_gamma(self._shape(r), self.gap / self.scale).sum(-1)
 
