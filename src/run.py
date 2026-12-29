@@ -7,9 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from retention_moe.models.retnet.adaptation import TimeIndexFusion
 from retention_moe.experiments.exp_retnet import ExpRetNet
-from retention_moe.training.optimization import load_forecast_weights
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,15 +24,7 @@ def run(mode, seed, device, output=None):
     if mode == "train":
         exp.train(search_only=True, record_task_weights=True)
         return
-    load_forecast_weights(exp, ROOT / "weights" / f"{name}.pt")
-    exp.model.eval()
-    saved = torch.load(ROOT / "weights" / f"{name}_time.pt", map_location="cpu", weights_only=True)
-    if saved["feature_export_id"] != exp.split_info["feature_export_id"]:
-        raise ValueError("Time-index feature mismatch")
-    cfg = saved["settings"]
-    fusion = TimeIndexFusion(cfg["basis_width"], saved["state_dict"]["gate"].numel(), cfg["ridge"])
-    fusion.load_state_dict(saved["state_dict"])
-    fusion.to(exp.device).eval()
+    fusion = exp.load_archive(ROOT / "weights", name)
     loader = exp.test_loader
     if mode == "check":
         loader = torch.utils.data.DataLoader(loader.dataset, batch_size=2, sampler=[0, 1])

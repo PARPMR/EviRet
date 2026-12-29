@@ -28,7 +28,7 @@ from retention_moe.data.retnet_dataset import (
     build_dataloaders,
     lifetime_context_from_batch,
 )
-from retention_moe.models.retnet.adaptation import observed_history
+from retention_moe.models.retnet.adaptation import TimeIndexFusion, observed_history
 from retention_moe.models.retnet.model import Model
 from retention_moe.models.retnet.task_grouped import CA_DIAGNOSTIC_KEYS, history_statistics
 from retention_moe.paths import artifact_directory
@@ -141,6 +141,18 @@ class ExpRetNet:
         # history
         self.history: Dict[str, List[float]] = {"train": [], "val": [], "lr": [], "train_parts": [], "val_parts": []}
 
+
+    def load_archive(self, weights, name):
+        """Load the matching uncalibrated N3-A3 and its separate time adapter."""
+        load_forecast_weights(self, weights / f"{name}.pt")
+        self.model.eval()
+        saved = torch.load(weights / f"{name}_time.pt", map_location="cpu", weights_only=True)
+        if saved["feature_export_id"] != self.split_info["feature_export_id"]:
+            raise ValueError("Time-index feature mismatch")
+        cfg = saved["settings"]
+        fusion = TimeIndexFusion(cfg["basis_width"], saved["state_dict"]["gate"].numel(), cfg["ridge"])
+        fusion.load_state_dict(saved["state_dict"])
+        return fusion.to(self.device).eval()
 
     def _build_input_feature_mask(self):
         n_features = int(self.args.enc_in)

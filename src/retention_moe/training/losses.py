@@ -9,6 +9,16 @@ from torch.nn import functional as F
 from retention_moe.models.shared.lifetime_heads import (
     gaussian_nll,
 )
+from retention_moe.models.shared.rul_cdf import distribution_scores
+
+
+def n4_objective(outputs, batch):
+    """Use fixed dataset weights so mini-batch composition cannot reweight devices."""
+    scores = distribution_scores(outputs["weights"], batch)
+    gate = outputs["gate_penalty"]
+    loss = scores["nll"] + scores["crps_h"] / 100. + 0.01 * gate
+    parts = dict(loss=loss, nll=scores["nll"], crps_h=scores["crps_h"], gate=gate)
+    return {name: (value * batch["weight"]).mean() for name, value in parts.items()}
 
 
 def weibull_conditional_prior_loss(

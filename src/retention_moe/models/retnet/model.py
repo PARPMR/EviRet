@@ -22,8 +22,9 @@ from retention_moe.models.retnet.RetNet_encdec2 import (
     RetNetEncoder,
     RetNetEncoderLayer,
 )
-from retention_moe.models.retnet.task_grouped import TaskGrouped
-from retention_moe.models.shared.lifetime_heads import LifetimeOutputHeads
+from retention_moe.models.retnet.task_grouped import GatedLifetime, TaskGrouped
+from retention_moe.models.shared.lifetime_heads import LifetimeOutputHeads, TRAJECTORY_LOGVAR_LIMITS
+from retention_moe.models.shared.rul_cdf import mixture_weights, summarize_cdf
 from retention_moe.models.shared.weibull import WeibullLifetime
 
 
@@ -312,6 +313,71 @@ class Model(nn.Module):
         return outputs["forecast_mu"]
 
     
+
+class FrozenTrajectory(nn.Module):
+    """Only the independent N3-A3 local modules, including its time adapter."""
+
+    def __init__(self, archived, fusion, dataset):
+        super().__init__()
+        group = archived.grouped
+        cfg = archived.configs
+        if (group.mixed or not group.filtered or cfg.channel_fusion or cfg.cross_task_expert
+                or cfg.variance_context or cfg.health_injection or cfg.task_fusion or cfg.cross_attention
+                or cfg.trajectory_baseline != "none" or group.targets != (0, 1, 2, 3)):
+            raise ValueError("N4-A1 requires the original independent four-channel N3-A3 trajectory.")
+        self.columns, self.mask_indices = group.local_columns, dataset.mask_indices
+        self.embedding, self.channel_id, self.queries = group.local_embedding, group.channel_id, group.queries
+        self.encoder, self.decoder = archived.encoder, archived.decoder
+        self.mu, self.logvar = archived.output_heads.traj_mu, archived.output_heads.traj_logvar
+        self.fusion = fusion
+        self.label_len = cfg.label_len
+        self.requires_grad_(False).eval()
+
+    @torch.no_grad()
+    def forward(self, batch):
+        x = batch["x_enc"]
+        values = x[:, :, self.columns].transpose(1, 2)
+        tokens = (self.embedding(values) + self.channel_id[None, :, None]).flatten(0, 1)
+        local, _ = self.encoder(tokens)
+        prefix = tokens[:, tokens.shape[1] - self.label_len:]
+        queries = self.queries.expand(len(tokens), -1, -1)
+        hidden, _ = self.decoder(torch.cat((prefix, queries), dim=1), local)
+        length = len(self.queries)
+        future = hidden[:, -length:].reshape(len(x), 4, length, -1).transpose(1, 2)
+        mu = self.fusion(self.mu(future).squeeze(-1), batch["original_history"], x[..., self.mask_indices] > 0.5)
+        logvar = self.logvar(future).squeeze(-1).clamp(*TRAJECTORY_LOGVAR_LIMITS)
+        return {"forecast_mu": mu, "forecast_logvar": logvar}
+
+
+class N4A1(nn.Module):
+    """Train the lifetime branch alone. Optionally predict both tasks in one pass."""
+
+    def __init__(self, trajectory, cfg, grid, edge_indices):
+        super().__init__()
+        self.trajectory = trajectory
+        self.lifetime = GatedLifetime(cfg, len(cfg.candidates))
+        self.register_buffer("grid", torch.as_tensor(grid))
+        self.register_buffer("edge_indices", torch.as_tensor(edge_indices))
+        self.levels = cfg.rul_quantiles_tuple
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.trajectory.eval()
+        return self
+
+    def forward(self, batch, *, statistical_only=False):
+        outputs = self.trajectory(batch) if "x_enc" in batch else {}
+        if statistical_only:
+            zero = batch["base"].new_zeros(len(batch["base"]))
+            outputs.update(a=zero, c=zero, gate_penalty=zero)
+        else:
+            outputs.update(self.lifetime(batch["history"], batch["marks"]))
+        weights = mixture_weights(outputs["a"], outputs["c"])
+        outputs["weights"] = weights
+        if "base" in batch:
+            outputs.update(summarize_cdf(self.grid, batch["base"], weights, self.edge_indices, self.levels))
+        return outputs
+
 
 if __name__ == '__main__':
     # model = Model(configs=None)

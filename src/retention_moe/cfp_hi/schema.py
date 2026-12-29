@@ -1,5 +1,7 @@
 """Column order of the exported CFP-HI feature matrix."""
 
+from dataclasses import dataclass
+
 RETNET_FEATURE_NAMES = [
     "Von_norm",
     "VF_norm",
@@ -27,6 +29,29 @@ RETNET_FEATURE_NAMES = [
 OBSERVATION_FEATURE_NAMES = RETNET_FEATURE_NAMES[:4] + RETNET_FEATURE_NAMES[10:19]
 
 CHANNELS = ("Von", "VF", "Vth", "Rth")
+
+
+@dataclass(frozen=True)
+class LifetimeSchema:
+    """Candidate sets and failure modes are independent of trajectory columns."""
+
+    candidates: tuple[str, ...]
+    failure_criteria: tuple[str, ...]
+
+    def __post_init__(self):
+        for names in (self.candidates, self.failure_criteria):
+            if not names or len(set(names)) != len(names) or not set(names) <= set(CHANNELS):
+                raise ValueError(f"Invalid lifetime channels: {names}")
+
+    @property
+    def channels(self):
+        return tuple(dict.fromkeys(self.candidates + self.failure_criteria))
+
+    @property
+    def criterion_indices(self):
+        return [self.channels.index(name) for name in self.failure_criteria]
+
+
 TREND = [f"trend_{c}" for c in CHANNELS]
 RESIDUAL = [f"residual_{c}" for c in CHANNELS]
 DISTANCE = [f"distance_{c}" for c in CHANNELS]

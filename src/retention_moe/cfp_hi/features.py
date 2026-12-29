@@ -25,12 +25,50 @@ from retention_moe.cfp_hi.prior import (
 from retention_moe.cfp_hi.schema import (
     DISTANCE,
     FILTER_FEATURE_NAMES,
+    LifetimeSchema,
     OBSERVATION_FEATURE_NAMES,
     RESIDUAL,
     RETNET_FEATURE_NAMES,
     TREND,
 )
 from retention_moe.training.optimization import build_scheduler, current_lr, step_scheduler
+
+
+@dataclass(frozen=True)
+class Measurements:
+    """Aligned physical observations. Labels and filtered/HI states are excluded."""
+
+    name: str
+    time: np.ndarray
+    raw: np.ndarray
+    mask: np.ndarray
+    baseline: np.ndarray
+    threshold: np.ndarray
+    ready_h: float
+
+    @property
+    def observed(self):
+        return self.mask & (self.time[:, None] >= self.ready_h) & np.isfinite(self.raw)
+
+    @property
+    def degradation(self):
+        delta = np.where(self.observed, self.raw - self.baseline, 0.)
+        return delta / self.threshold
+
+
+def lifetime_measurements(device, schema: LifetimeSchema, fractions, *, stop=None):
+    indices = [device.channels.index(name) for name in schema.channels]
+    mask_columns = [device.feature_names.index(f"mask_{name}") for name in schema.channels]
+    baseline = device.norm_offset[indices].astype(float)
+    threshold = np.abs(baseline) * [fractions[name] for name in schema.channels]
+    if not np.isfinite(threshold).all() or np.any(threshold <= 0):
+        raise ValueError(f"{device.sample_id}: invalid healthy baseline or threshold.")
+    if device.baseline_ready_h is None or not np.isfinite(device.baseline_ready_h):
+        raise ValueError(f"{device.sample_id}: missing healthy prefix availability.")
+    return Measurements(
+        device.sample_id, device.events[:stop].astype(float), device.raw_values[:stop, indices],
+        device.features[:stop, mask_columns] > 0.5, baseline, threshold, device.baseline_ready_h,
+    )
 
 
 @dataclass

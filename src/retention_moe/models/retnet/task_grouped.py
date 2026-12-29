@@ -18,7 +18,9 @@ from retention_moe.cfp_hi.schema import (
 from retention_moe.models.retnet.corrected_lifetime import GroupedWeibull
 from retention_moe.models.retnet.embedding import ContinuousTemporalEmbedding
 from retention_moe.models.retnet.MoE import FeedForwardExpert
+from retention_moe.models.retnet.RetNet_encdec2 import RetNetEncoder, RetNetEncoderLayer
 from retention_moe.models.shared.lifetime_heads import TRAJECTORY_LOGVAR_LIMITS
+from retention_moe.statistics.bfre import FEATURES
 
 RAW = [f"{c}_norm" for c in CHANNELS]
 EVIDENCE = [f"e_{c}" for c in CHANNELS]
@@ -104,6 +106,70 @@ class ResidualHistoryAttention(nn.Module):
         attn_mask = blocked.repeat_interleave(self.attn.num_heads, dim=0)
         update, _ = self.attn(self.query_norm(query), source, source, attn_mask=attn_mask, need_weights=False)
         return self.gate * update.masked_fill(~available.unsqueeze(-1), 0)
+
+
+def relative_marks(marks):
+    return torch.cat((marks[..., :1] - marks[:, :1, :1], marks[..., 1:]), dim=-1)
+
+
+def pool_history(history, window, pool):
+    recent = history[:, -window:].mean(1)
+    return pool(torch.cat((history[:, -1], recent, history.mean(1)), -1))
+
+
+class GatedLifetime(nn.Module):
+    """Two gated sets × Base/Full, encoded by one causal Retention stack."""
+
+    def __init__(self, cfg, channels):
+        super().__init__()
+        width = cfg.d_model
+        self.window = cfg.history_window
+        self.relative_time = cfg.relative_time_encoding
+        self.channel_id = nn.Parameter(torch.randn(channels, width) * 0.02)
+        self.embedding = nn.Sequential(nn.Linear(len(FEATURES), width), nn.GELU(), nn.Linear(width, width))
+        self.gates = nn.ModuleList([
+            nn.Sequential(nn.Linear(len(FEATURES), 32), nn.GELU(), nn.Linear(32, 1))
+            for _ in range(2)
+        ])
+        for gate in self.gates:
+            nn.init.constant_(gate[-1].bias, 0.5)
+        self.temporal = ContinuousTemporalEmbedding(width, input_dim=2, dropout=cfg.dropout)
+        self.full_embedding = nn.Parameter(torch.randn(width) * 0.02)
+        self.encoder = RetNetEncoder([
+            RetNetEncoderLayer(width, cfg.n_heads, cfg.d_ff, dropout=cfg.dropout,
+                               use_local_conv=False, use_moe=False, causal=True)
+            for _ in range(cfg.e_layers)
+        ], norm_layer=nn.LayerNorm(width))
+        self.pool = nn.Linear(3 * width, width)
+        self.gamma = nn.Parameter(torch.tensor(cfg.fhmr_gamma_init))
+        self.projection = nn.Linear(width, width)
+        self.readouts = nn.ModuleList([nn.Linear(width, 1) for _ in range(2)])
+        for head in self.readouts:
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+
+    def forward(self, history, marks):
+        # [batch, Base/Full, time, candidate, feature]
+        batch, streams, length, _, _ = history.shape
+        observed = history[..., FEATURES.index("available")]
+        gates = torch.cat([gate(history) for gate in self.gates], -1).clamp(0., 1.)
+        gates = gates * observed[..., None]
+        values = self.embedding(history) + self.channel_id
+        tokens = gates.transpose(-1, -2) @ values
+        tokens = tokens / gates.sum(-2).clamp_min(1.)[..., None]
+        marks = marks.flatten(0, 1)
+        if self.relative_time:
+            marks = relative_marks(marks)
+        time = self.temporal(marks).reshape(batch, streams, length, -1)
+        time = torch.stack((time[:, 0], time[:, 1] + self.full_embedding), dim=1)
+        tokens = (tokens + time.unsqueeze(-2)).transpose(2, 3)
+        encoded, _ = self.encoder(tokens.flatten(0, 2))
+        pooled = pool_history(encoded, self.window, self.pool).reshape(batch, streams, 2, -1)
+        fused = pooled[:, 0] + self.gamma * self.projection(pooled[:, 1])
+        active = gates.amax(dim=(1, 2, 3)) > 0
+        correction = torch.cat([head(fused[:, j]) for j, head in enumerate(self.readouts)], -1)
+        a, c = correction.masked_fill(~active, 0.).unbind(-1)
+        return {"a": a, "c": c, "gate_penalty": gates.mean(dim=(1, 2, 3, 4))}
 
 
 class TaskGrouped(nn.Module):
@@ -200,8 +266,7 @@ class TaskGrouped(nn.Module):
             tokens = tokens + self.smooth_embedding(smooth) + self.distance_embedding(distance)
         if hasattr(self, "temporal_embedding"):
             if getattr(self.cfg, "relative_time_encoding", False):
-                relative = marks[..., :1] - marks[:, :1, :1]
-                marks = torch.cat((relative, marks[..., 1:]), dim=-1)
+                marks = relative_marks(marks)
             tokens = tokens + self.temporal_embedding(marks)
         return tokens
 
@@ -354,8 +419,7 @@ class TaskGrouped(nn.Module):
                 lifetime = decoded[:, -1]
                 global_aux_loss = global_aux_loss + aux["moe_aux_loss"]
             else:
-                recent = history[:, -cfg.history_window:].mean(1)
-                lifetime = self.pool(torch.cat((history[:, -1], recent, history.mean(1)), -1))
+                lifetime = pool_history(history, cfg.history_window, self.pool)
             if hasattr(self, "fhmr_mode"):
                 if context is not None and "fhmr_x" in context and context["fhmr_x"].shape[1:3] != (1, x.size(1)):
                     raise ValueError("Residual FHMR requires one Full stream with the Base input length.")

@@ -1,0 +1,15 @@
+{
+  "candidates": ["Von", "VF", "Vth", "Rth"],
+  "failure_criteria": ["Von", "Rth"],
+  "quadrature_nodes": 12,
+  "integration_step_h": 2.0,
+  "d_model": 128,
+  "n_heads": 4,
+  "e_layers": 2,
+  "d_ff": 256,
+  "lr": 0.0003,
+  "batch_size": 8,
+  "epochs": 100,
+  "patience": 15,
+  "grad_clip": 1.0
+}

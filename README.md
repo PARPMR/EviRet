@@ -1,4 +1,8 @@
-# EviRet · N3-A3
+# EviRet · N4-A1 与 N3-A3
+
+[N4-A1 运行指南](docs/N4-A1/README.md) 包含单轮冒烟测试、五组正式训练和对比汇总命令。新入口为 `python src/run_n4_a1.py --seed 42`，输出至 `runs/N4-A1/`。以下为原 N3-A3 入口说明。
+
+## N3-A3
 
 Evidence-Guided Retention Network。以原项目 former_results/E01_W3_D3_N3/N3-A3 的五组正式实验为基准。原命令为 python src/run.py e01-w3-d3-n3 --a3。新入口直接使用各组实际参数，省去对照组和旧结果目录依赖。
 

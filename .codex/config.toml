@@ -1,0 +1,13 @@
+default_permissions = "eviret"
+
+[features]
+network_proxy = true
+
+[permissions.eviret]
+extends = ":workspace"
+
+[permissions.eviret.network]
+enabled = true
+
+[permissions.eviret.network.domains]
+"100.85.238.42" = "allow"

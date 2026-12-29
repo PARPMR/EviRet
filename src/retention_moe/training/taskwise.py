@@ -18,8 +18,8 @@ from retention_moe.training.dynamic_weighting import (
     controller_settings,
     validate_dynamic_weighting,
 )
-from retention_moe.training.losses import weibull_training_loss
-from retention_moe.training.optimization import EarlyStopping, TaskOptimizer, current_lr, save_json
+from retention_moe.training.losses import n4_objective, weibull_training_loss
+from retention_moe.training.optimization import EarlyStopping, TaskOptimizer, current_lr, move_batch_to_device, save_json
 from retention_moe.training.shape_crps import ShapeCRPSWeights
 
 PREFIXES = {
@@ -59,6 +59,54 @@ def owner(name):
     if group is None:
         raise ValueError(f"No training task owns {name}")
     return group
+
+
+def train_n4_lifetime(model, train, val, cfg, directory):
+    """One optimizer for both corrections. Restore the best validation objective."""
+    params = list(model.lifetime.parameters())
+    optimizer = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
+    generator = torch.Generator().manual_seed(cfg.train_seed)
+    train_loader = torch.utils.data.DataLoader(train, cfg.batch_size, shuffle=True, generator=generator)
+    val_loader = torch.utils.data.DataLoader(val, cfg.batch_size)
+    checkpoint = directory / "lifetime.pt"
+
+    def epoch(loader, training):
+        model.train(training)
+        totals = defaultdict(float)
+        for batch in loader:
+            batch.pop("base", None)  # The score terms are sufficient for optimization.
+            batch = move_batch_to_device(batch, model.grid.device)
+            with torch.set_grad_enabled(training):
+                if training:
+                    optimizer.zero_grad(set_to_none=True)
+                parts = n4_objective(model(batch), batch)
+                if not torch.isfinite(parts["loss"]):
+                    raise FloatingPointError("Non-finite N4-A1 loss.")
+                if training:
+                    parts["loss"].backward()
+                    torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip, error_if_nonfinite=True)
+                    optimizer.step()
+            for key, value in parts.items():
+                totals[key] += value.item() * len(batch["history"]) / len(loader.dataset)
+        return dict(totals)
+
+    best, best_epoch = float("inf"), 0
+    history = []
+    for step in range(1, cfg.epochs + 1):
+        train_metrics = epoch(train_loader, True)
+        val_metrics = epoch(val_loader, False)
+        history.append(dict(epoch=step, train=train_metrics, val=val_metrics))
+        if val_metrics["loss"] < best:
+            best, best_epoch = val_metrics["loss"], step
+            torch.save(dict(epoch=step, state_dict=model.lifetime.state_dict()), checkpoint)
+        save_json(directory / "training.json", dict(best_epoch=best_epoch, history=history))
+        print(f"Epoch {step} train={train_metrics['loss']:.5f} val={val_metrics['loss']:.5f} "
+              f"best={best_epoch}", flush=True)
+        if step - best_epoch >= cfg.patience:
+            break
+    saved = torch.load(checkpoint, map_location=model.grid.device, weights_only=True)
+    model.lifetime.load_state_dict(saved["state_dict"])
+    model.eval()
 
 
 class TaskwiseTraining:
