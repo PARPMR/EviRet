@@ -1,4 +1,4 @@
-"""Render N4-A1 diagnostics from completed, uncalibrated evaluations."""
+"""Render N4 diagnostics from completed evaluations."""
 import json
 from collections import defaultdict
 
@@ -17,15 +17,16 @@ from retention_moe.visualization.lifetime import plot_rul_scatter_plus
 from retention_moe.visualization.reliability import plot_reliability_curves_plus
 from retention_moe.visualization.rul_intervals import plot_rul_intervals
 
-VARIANTS = ("A0", "A1-S", "A1")
 COLORS = (GRAY, ORANGE, BLUE)
 DPI = 300
 
 
-def _read_predictions(directory, dataset, variant):
+def _read_predictions(directory, dataset, variant, trained):
     fields = ["anchor_index", "anchor_time_h", "rul", "known", "rul_mu", "rul_interval_raw",
               "failure_cdf", "pit"]
-    if variant == "A1":
+    if trained != "A1":
+        fields.append("rul_interval_calibrated")
+    if variant == trained:
         fields.extend(["forecast_mu", "forecast_logvar"])
     arrays = defaultdict(list)
     for device in dataset.devices:
@@ -66,13 +67,13 @@ def _pit_distribution(pred):
 
 
 def _plot_calibration(predictions, directory):
-    if not predictions["A1"]["rul_valid"].any():
+    if not predictions["A0"]["rul_valid"].any():
         return
     fig, axes = plt.subplots(2, 3, figsize=(DOUBLE_COLUMN, 4.2), layout="constrained",
                              sharex=True, sharey="row")
     _title(fig, "RUL distribution calibration · equal weight per device")
     edges = np.linspace(0., 1., 11)
-    for i, (variant, color) in enumerate(zip(VARIANTS, COLORS)):
+    for i, (variant, color) in enumerate(zip(predictions, COLORS)):
         pit, weights = _pit_distribution(predictions[variant])
         hist, curve = axes[:, i]
         hist.hist(pit, bins=edges, weights=weights, color=color, rwidth=0.88)
@@ -95,11 +96,11 @@ def _plot_calibration(predictions, directory):
     _save(fig, directory, "pit_calibration", DPI, False)
 
 
-def _plot_training(directory):
+def _plot_training(directory, trained):
     log = json.loads((directory / "training.json").read_text(encoding="utf-8"))
     epochs = [item["epoch"] for item in log["history"]]
     fig, axes = plt.subplots(2, 2, sharex=True, figsize=(DOUBLE_COLUMN, 4.1), layout="constrained")
-    _title(fig, f"N4-A1 training · selected epoch {log['best_epoch']}")
+    _title(fig, f"N4-{trained} training · selected epoch {log['best_epoch']}")
     metrics = [("loss", "Objective"), ("nll", "NLL"), ("crps_h", "CRPS (h)"), ("gate", "Mean gate")]
     for ax, (key, label) in zip(axes.flat, metrics):
         for role, color, style in (("train", BLUE, "-"), ("val", GREEN, "--")):
@@ -119,11 +120,11 @@ def _plot_training(directory):
     _save(fig, directory, "training_curves", DPI, False)
 
 
-def _plot_split(directory, dataset, cfg):
+def _plot_split(directory, dataset, cfg, trained):
     output = directory / "figures"
     output.mkdir(exist_ok=True)
-    predictions = {v: _read_predictions(directory, dataset, v) for v in VARIANTS}
-    shared = predictions["A1"]
+    predictions = {v: _read_predictions(directory, dataset, v, trained) for v in ("A0", "A1-S", trained)}
+    shared = predictions[trained]
     _attach_targets(shared, dataset, cfg.history_window)
     write_horizon_scores(directory / "trajectory_horizons.csv", shared, dataset.target_channels)
     plot_device_forecast_overview(shared, dataset, output, dpi=DPI)
@@ -134,15 +135,18 @@ def _plot_split(directory, dataset, cfg):
         target = output / variant
         target.mkdir(exist_ok=True)
         plot_rul_scatter_plus(pred, target, max_points_per_device=len(pred["rul"]), dpi=DPI)
-        plot_rul_intervals(pred, target, {"raw": {}}, dpi=DPI)
+        intervals = {"raw": {}}
+        if "rul_interval_calibrated" in pred:
+            intervals["calibrated"] = {}
+        plot_rul_intervals(pred, target, intervals, dpi=DPI, variant=variant if trained != "A1" else None)
         # Common bin endpoints for all variants, including A0. No Weibull assumption for A1.
         plot_reliability_curves_plus(pred, target, cfg.hazard_bin_width_h, dpi=DPI)
     _plot_calibration(predictions, output)
 
 
-def plot_run(directory, cfg, val, test):
+def plot_run(directory, cfg, val, test, trained="A1"):
     with publication_style():
-        _plot_training(directory)
+        _plot_training(directory, trained)
         for role, dataset in (("val", val), ("test", test)):
             print(f"Rendering {role} figures and trajectory scores", flush=True)
-            _plot_split(directory / role, dataset, cfg)
+            _plot_split(directory / role, dataset, cfg, trained)

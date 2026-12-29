@@ -24,7 +24,8 @@ from retention_moe.models.retnet.RetNet_encdec2 import (
 )
 from retention_moe.models.retnet.task_grouped import GatedLifetime, TaskGrouped
 from retention_moe.models.shared.lifetime_heads import LifetimeOutputHeads, TRAJECTORY_LOGVAR_LIMITS
-from retention_moe.models.shared.rul_cdf import mixture_weights, summarize_cdf
+from retention_moe.models.shared.power_time import PowerTime, batch_gamma
+from retention_moe.models.shared.rul_cdf import distribution_scores, mixture_weights, summarize_cdf
 from retention_moe.models.shared.weibull import WeibullLifetime
 
 
@@ -352,6 +353,8 @@ class FrozenTrajectory(nn.Module):
 class N4A1(nn.Module):
     """Train the lifetime branch alone. Optionally predict both tasks in one pass."""
 
+    variant = "A1"
+
     def __init__(self, trajectory, cfg, grid, edge_indices):
         super().__init__()
         self.trajectory = trajectory
@@ -365,18 +368,51 @@ class N4A1(nn.Module):
         self.trajectory.eval()
         return self
 
-    def forward(self, batch, *, statistical_only=False):
+    def corrections(self, batch, statistical_only):
         outputs = self.trajectory(batch) if "x_enc" in batch else {}
         if statistical_only:
             zero = batch["base"].new_zeros(len(batch["base"]))
             outputs.update(a=zero, c=zero, gate_penalty=zero)
         else:
             outputs.update(self.lifetime(batch["history"], batch["marks"]))
+        return outputs
+
+    def forward(self, batch, *, statistical_only=False, summarize=True):
+        outputs = self.corrections(batch, statistical_only)
         weights = mixture_weights(outputs["a"], outputs["c"])
         outputs["weights"] = weights
-        if "base" in batch:
+        if summarize and "base" in batch:
             outputs.update(summarize_cdf(self.grid, batch["base"], weights, self.edge_indices, self.levels))
         return outputs
+
+    @staticmethod
+    def scores(outputs, batch):
+        return distribution_scores(outputs["weights"], batch)
+
+
+class N4A2B(N4A1):
+    """Use the same frozen trajectory and two gated encodings with a power time transform."""
+
+    def __init__(self, trajectory, cfg, grid, edge_indices):
+        super().__init__(trajectory, cfg, grid, edge_indices)
+        self.mean_only = cfg.mean_only
+        self.variant = "A2B-mu" if self.mean_only else "A2B"
+        if self.mean_only:
+            self.lifetime.readouts[1].requires_grad_(False)
+
+    def forward(self, batch, *, statistical_only=False, summarize=True):
+        outputs = self.corrections(batch, statistical_only)
+        if self.mean_only:
+            outputs["c"] = torch.zeros_like(outputs["a"])
+        dist = PowerTime(self.grid, batch["base"], outputs["a"], outputs["c"])
+        outputs["distribution"] = dist
+        if summarize:
+            outputs.update(dist.summarize(self.edge_indices, self.levels))
+        return outputs
+
+    @staticmethod
+    def scores(outputs, batch):
+        return outputs["distribution"].scores(batch["rul"], batch["known"], batch_gamma(batch["gamma"]))
 
 
 if __name__ == '__main__':

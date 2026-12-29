@@ -1,4 +1,4 @@
-"""Device-wise cross fitting and prefix sampling for the N4-A1 lifetime task."""
+"""Device-wise cross fitting and prefix sampling for N4 lifetime models."""
 from dataclasses import asdict, dataclass
 from time import perf_counter
 
@@ -78,9 +78,12 @@ def scoring_cache(conditional, grid, base, y, known):
 class LifetimeWindows(Dataset):
     """Store per-device arrays once. Materialize only the sampled prefixes per batch."""
 
-    def __init__(self, source, role, cfg, schema, fractions, folds, grid, directory, quick=False):
+    def __init__(self, source, role, cfg, schema, fractions, folds, grid, directory, quick=False,
+                 *, beta_cache=True):
         self.source = source
+        self.role = role
         self.training = role == "train"
+        self.beta_cache = beta_cache
         self.records, self.rows, self.indices = {}, [], {}
         self.statistics_ms = {}
         directory.mkdir(parents=True, exist_ok=True)
@@ -102,7 +105,12 @@ class LifetimeWindows(Dataset):
             observed = device.event_observed_device
             end = device.failure_time_h if observed else device.record_end_h
             y = end - data.time[anchors]
-            terms = scoring_cache(conditional, grid, base, y, np.full(len(anchors), observed, dtype=bool))
+            known = np.full(len(anchors), observed, dtype=bool)
+            if beta_cache:
+                terms = scoring_cache(conditional, grid, base, y, known)
+            else:
+                # The inverse scoring time changes on every optimizer step.
+                terms = dict(rul=y, known=known, **vars(conditional))
             np.savez(directory / f"{name}.npz", training_ids=stats.training_ids, features=features,
                      anchors=anchors, base=base, **terms)
             self.records[name] = (device, features, base, terms)
@@ -124,8 +132,13 @@ class LifetimeWindows(Dataset):
         full_marks = np.column_stack((times / self.source.time_norm_h,
                                       np.diff(times, prepend=times[0]) / self.source.token_gap_norm_h))
         result = dict(anchor_index=anchor, history=np.stack([features[start:anchor + 1], features[full]]),
-                      marks=np.stack([base_marks, full_marks]).astype(np.float32),
-                      weight=self.weights[name], **{key: value[j] for key, value in terms.items()})
-        if not self.training:
+                      marks=np.stack([base_marks, full_marks]).astype(np.float32), weight=self.weights[name])
+        if self.beta_cache:
+            result.update({key: value[j] for key, value in terms.items()})
+        else:
+            gamma = {key: terms[key] for key in ("growth", "scale", "weights")}
+            gamma.update(rate=terms["rate"][j], gap=terms["gap"][j])
+            result.update(rul=terms["rul"][j], known=terms["known"][j], gamma=gamma)
+        if not self.training or not self.beta_cache:
             result["base"] = base[j]
         return result

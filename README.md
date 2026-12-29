@@ -1,4 +1,6 @@
-# EviRet · N4-A1 与 N3-A3
+# EviRet · N4-A2B、N4-A1 与 N3-A3
+
+[N4-A2B 运行指南](docs/N4-A2B/README.md) 包含单调时间变换、A2B-μ 消融、独立器件 CQR 和验证集与测试集的分开汇总。入口为 `python src/run_n4_a2b.py --seed 42`，默认输出至 `runs/N4-A2B/`。
 
 [N4-A1 运行指南](docs/N4-A1/README.md) 包含单轮冒烟测试、五组正式训练和对比汇总命令。新入口为 `python src/run_n4_a1.py --seed 42`，输出至 `runs/N4-A1/`。以下为原 N3-A3 入口说明。
 

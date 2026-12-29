@@ -66,6 +66,10 @@ def summarize_seeds(root, seeds):
         tables.append(table)
     if any(config != configs[0] for config in configs):
         raise ValueError("N4-A1 settings differ across splits. Rerun the affected seeds.")
+    write_summary(tables, root)
+
+
+def write_summary(tables, root):
     combined = pd.concat(tables, ignore_index=True)
     combined.to_csv(root / "per_seed.csv", index=False)
     grouped = combined.drop(columns="seed").groupby("variant", sort=False)

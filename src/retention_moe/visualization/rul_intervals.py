@@ -15,7 +15,7 @@ from retention_moe.visualization.cfp_hi import (
 )
 
 
-def plot_rul_intervals(preds, output, report, *, max_devices=None, dpi=600):
+def plot_rul_intervals(preds, output, report, *, max_devices=None, dpi=600, variant=None):
     if "rul_interval_raw" not in preds:
         return
     with publication_style():
@@ -25,9 +25,14 @@ def plot_rul_intervals(preds, output, report, *, max_devices=None, dpi=600):
             take = take[np.argsort(time[take], kind="stable")]
             x = time[take]
             fig, ax = plt.subplots(figsize=(DOUBLE_COLUMN, 3.35), constrained_layout=True)
-            fig.suptitle(f"Remaining useful life · {device}")
+            title = f"Remaining useful life · {device}"
+            fig.suptitle(f"{variant} · {title}" if variant else title)
+            calibrated = "Calibrated 80% interval"
+            if variant and "calibrated" in report:
+                offset = preds["rul_interval_calibrated"][take[0], 1] - preds["rul_interval_raw"][take[0], 1]
+                calibrated = f"CQR 80% (+{offset:.2f} h)" if offset else "CQR 80% (same as raw)"
             for key, color, alpha, label in [
-                ("calibrated", BLUE, 0.22, "Calibrated 80% interval"),
+                ("calibrated", BLUE, 0.22, calibrated),
                 ("raw", ORANGE, 0.32, "Raw Q10–Q90"),
             ]:
                 if key not in report:

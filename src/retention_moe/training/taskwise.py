@@ -63,7 +63,7 @@ def owner(name):
 
 def train_n4_lifetime(model, train, val, cfg, directory):
     """One optimizer for both corrections. Restore the best validation objective."""
-    params = list(model.lifetime.parameters())
+    params = [p for p in model.lifetime.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
     generator = torch.Generator().manual_seed(cfg.train_seed)
     train_loader = torch.utils.data.DataLoader(train, cfg.batch_size, shuffle=True, generator=generator)
@@ -74,14 +74,14 @@ def train_n4_lifetime(model, train, val, cfg, directory):
         model.train(training)
         totals = defaultdict(float)
         for batch in loader:
-            batch.pop("base", None)  # The score terms are sufficient for optimization.
             batch = move_batch_to_device(batch, model.grid.device)
             with torch.set_grad_enabled(training):
                 if training:
                     optimizer.zero_grad(set_to_none=True)
-                parts = n4_objective(model(batch), batch)
+                outputs = model(batch, summarize=False)
+                parts = n4_objective(outputs, batch, model.scores(outputs, batch), getattr(cfg, "correction_l2", 0.))
                 if not torch.isfinite(parts["loss"]):
-                    raise FloatingPointError("Non-finite N4-A1 loss.")
+                    raise FloatingPointError(f"Non-finite N4-{model.variant} loss.")
                 if training:
                     parts["loss"].backward()
                     torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip, error_if_nonfinite=True)

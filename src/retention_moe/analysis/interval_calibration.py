@@ -23,10 +23,10 @@ def _rul_bounds(pred, indices):
     return bounds
 
 
-def fit_intervals(cal, levels):
-    """Estimate both corrections without access to any test targets."""
+def fit_rul_intervals(cal, levels):
+    """Expansion-only window CQR for the central 80% lifetime interval."""
     indices = quantile_indices(levels)
-    result = {"rul_offset_h": None, "rul_scores": 0, "trajectory": []}
+    result = {"rul_offset_h": None, "rul_scores": 0}
     if indices is not None:
         lower, upper = _rul_bounds(cal, indices).T
         truth = cal["rul"].ravel()
@@ -42,6 +42,17 @@ def fit_intervals(cal, levels):
             result["rul_offset_h"] = max(0.0, float(np.partition(scores, rank - 1)[rank - 1]))
     else:
         result["rul_unavailable"] = "Both Q10 and Q90 are required"
+    return result
+
+
+def expand_rul_interval(raw, offset):
+    return np.maximum(0.0, raw + np.array([-offset, offset]))
+
+
+def fit_intervals(cal, levels):
+    """Estimate both corrections without access to any test targets."""
+    result = fit_rul_intervals(cal, levels)
+    result["trajectory"] = []
     sigma = np.exp(0.5 * cal["forecast_logvar"])
     residual = (cal["y_future"] - cal["forecast_mu"]) / sigma
     for c in range(residual.shape[-1]):
@@ -88,7 +99,7 @@ def evaluate_intervals(pred, levels, fit, channel_names):
         intervals = {"raw": raw}
         if fit is not None and fit["rul_offset_h"] is not None:
             offset = fit["rul_offset_h"]
-            calibrated = np.maximum(0.0, raw + np.array([-offset, offset]))
+            calibrated = expand_rul_interval(raw, offset)
             pred["rul_interval_calibrated"] = calibrated
             intervals["calibrated"] = calibrated
         ids = pred["sample_id"]
