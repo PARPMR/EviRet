@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from retention_moe.analysis.interval_calibration import expand_rul_interval, quantile_indices
-from retention_moe.analysis.n4_a1 import comparison, device_metrics, score_a0
+from retention_moe.analysis.n4_a1 import comparison, correction_metrics, device_metrics, score_a0
 from retention_moe.analysis.n4_a2b import check_calibration_devices, fit_cqr, rul_metrics
 from retention_moe.analysis.retnet_performance import synchronize
 from retention_moe.cfp_hi.schema import LifetimeSchema
@@ -17,7 +17,7 @@ from retention_moe.data.n4_a1 import LifetimeWindows, fit_folds, integration_gri
 from retention_moe.data.retnet_dataset import build_dataloaders
 from retention_moe.experiments.exp_retnet import ExpRetNet
 from retention_moe.models.retnet.adaptation import observed_history
-from retention_moe.models.retnet.model import FrozenTrajectory, N4A1, N4A2B, N4A2C
+from retention_moe.models.retnet.model import FrozenTrajectory, N4A1, N4A2B, N4A2C, N4A3
 from retention_moe.training.optimization import move_batch_to_device, save_json, set_seed
 from retention_moe.training.taskwise import train_n4_lifetime
 from retention_moe.visualization.n4_a1 import plot_run
@@ -36,6 +36,8 @@ def evaluate(archive, fusion, model, windows, cfg, directory, stats, fits=None):
     trained = sum(p.numel() for p in model.lifetime.parameters() if p.requires_grad)
     counts = {"A0": _count(archive.model) + _count(fusion), "A1-S": shared,
               model.variant: shared + _count(model.lifetime)}
+    if isinstance(model, N4A3):
+        counts[model.variant] -= _count(model.lifetime.hi_head)
     calibrating = windows.role == "calibration"
     calibration = defaultdict(list)
     bounds = quantile_indices(cfg.rul_quantiles_tuple)
@@ -129,6 +131,8 @@ def evaluate(archive, fusion, model, windows, cfg, directory, stats, fits=None):
                 row.update(trajectory_metrics, rul_offset_h=expansion, **rul_metrics(pred))
                 if isinstance(model, N4A2C):
                     row["abs_bias_h"] = abs(row["bias_h"])
+                if isinstance(model, N4A3) and variant == model.variant:
+                    row.update(correction_metrics(pred))
             summaries.append(row)
         print(f"{directory.name} {name}: {len(indices)} matched anchors", flush=True)
     if calibrating:

@@ -442,6 +442,19 @@ class N4A2C(N4A1):
         return outputs["distribution"].scores(batch["rul"], batch["known"])
 
 
+class N4A3(N4A2C):
+    """A2C with one training-only readout from the shared fused representations."""
+
+    variants = {"full": "A3", "cfp": "A3-CFP", "no-proj": "A3-NoProj"}
+
+    def __init__(self, trajectory, cfg, grid, edge_indices):
+        super().__init__(trajectory, cfg, grid, edge_indices)
+        self.variant = self.variants[cfg.aux_variant]
+        # Preserve A2C's random stream for dropout and data loading.
+        with torch.random.fork_rng(devices=[]):
+            self.lifetime.hi_head = nn.Sequential(nn.Linear(2 * cfg.d_model, 1), nn.Sigmoid())
+
+
 if __name__ == '__main__':
     # model = Model(configs=None)
 

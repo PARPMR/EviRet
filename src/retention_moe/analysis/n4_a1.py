@@ -44,12 +44,31 @@ def device_metrics(name, variant, pred, cfg, params, trainable, latency):
     return row
 
 
+def correction_metrics(pred):
+    result = {}
+    for key in ("a", "c"):
+        values = pred[key].astype(float)
+        result[f"{key}_mean"] = values.mean()
+        result[f"{key}_device_std"] = values.std()
+    return result
+
+
+def device_average(devices):
+    groups = devices.drop(columns=["device", "anchors", "late_anchors"]).groupby(["seed", "variant"], sort=False)
+    averages = groups.mean()
+    for key in ("a", "c"):
+        if f"{key}_device_std" in devices:
+            # Total variance with equal mass per device, regardless of window count.
+            within = groups[f"{key}_device_std"].agg(lambda s: (s ** 2).mean())
+            between = groups[f"{key}_mean"].var(ddof=0)
+            averages[f"{key}_group_std"] = np.sqrt(within + between)
+    return averages
+
+
 def comparison(rows, directory):
     devices = pd.DataFrame(rows)
     devices.to_csv(directory / "devices.csv", index=False)
-    per_seed = devices.drop(columns=["device", "anchors", "late_anchors"]).groupby(
-        ["seed", "variant"], sort=False).mean()
-    per_seed.to_csv(directory / "comparison.csv")
+    device_average(devices).to_csv(directory / "comparison.csv")
 
 
 def summarize_seeds(root, seeds):
@@ -76,3 +95,4 @@ def write_summary(tables, root, *, display=("mae_h", "crps_h")):
     summary = pd.concat([grouped.mean().add_suffix("_mean"), grouped.std(ddof=1).add_suffix("_std")], axis=1)
     summary.to_csv(root / "summary.csv")
     print(summary[[f"{key}_{stat}" for key in display for stat in ("mean", "std")]].to_string())
+    return summary

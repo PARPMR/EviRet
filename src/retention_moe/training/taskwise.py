@@ -18,6 +18,7 @@ from retention_moe.training.dynamic_weighting import (
     controller_settings,
     validate_dynamic_weighting,
 )
+from retention_moe.training.hi import HIEpoch
 from retention_moe.training.losses import n4_objective, weibull_training_loss
 from retention_moe.training.optimization import (
     EarlyStopping, TaskOptimizer, current_lr, move_batch_to_device, save_json, step_scheduler,
@@ -85,6 +86,7 @@ def train_n4_lifetime(model, train, val, cfg, directory, *, log_every=1, tune=Fa
 
     def epoch(loader, training):
         model.train(training)
+        hi = HIEpoch(model.lifetime, cfg) if training and hasattr(cfg, "aux_variant") else None
         totals = defaultdict(float)
         seen = 0
         for batch in loader:
@@ -100,12 +102,18 @@ def train_n4_lifetime(model, train, val, cfg, directory, *, log_every=1, tune=Fa
                     raise FloatingPointError(f"Non-finite N4-{model.variant} loss.")
                 seen += n
                 if training:
-                    (parts["loss"] * (n / group_size)).backward()
+                    if hi is None:
+                        (parts["loss"] * (n / group_size)).backward()
+                    else:
+                        hi.backward(parts["loss"], outputs["q"], batch)
                     if seen % cfg.batch_size == 0 or seen == len(loader.dataset):
-                        torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip, error_if_nonfinite=True)
+                        main = params if hi is None else hi.main
+                        torch.nn.utils.clip_grad_norm_(main, cfg.grad_clip, error_if_nonfinite=True)
                         optimizer.step()
             for key, value in parts.items():
                 totals[key] += value.item() * n / len(loader.dataset)
+        if hi is not None:
+            totals.update(hi.metrics())
         if tune and not training:
             totals["loss"] = totals["nll"] + totals["crps_h"] / 100.
         return dict(totals)

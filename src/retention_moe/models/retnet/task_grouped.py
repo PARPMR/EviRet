@@ -144,6 +144,7 @@ class GatedLifetime(nn.Module):
         self.gamma = nn.Parameter(torch.tensor(cfg.fhmr_gamma_init))
         self.projection = nn.Linear(width, width)
         self.readouts = nn.ModuleList([nn.Linear(width, 1) for _ in range(2)])
+        self.hi_head = None
         for head in self.readouts:
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
@@ -166,10 +167,13 @@ class GatedLifetime(nn.Module):
         encoded, _ = self.encoder(tokens.flatten(0, 2))
         pooled = pool_history(encoded, self.window, self.pool).reshape(batch, streams, 2, -1)
         fused = pooled[:, 0] + self.gamma * self.projection(pooled[:, 1])
+        outputs = {}
+        if self.training and self.hi_head is not None:
+            outputs["q"] = self.hi_head(fused.flatten(1)).squeeze(-1)
         active = gates.amax(dim=(1, 2, 3)) > 0
         correction = torch.cat([head(fused[:, j]) for j, head in enumerate(self.readouts)], -1)
         a, c = correction.masked_fill(~active, 0.).unbind(-1)
-        return {"a": a, "c": c, "gate_penalty": gates.mean(dim=(1, 2, 3, 4))}
+        return dict(outputs, a=a, c=c, gate_penalty=gates.mean(dim=(1, 2, 3, 4)))
 
 
 class TaskGrouped(nn.Module):

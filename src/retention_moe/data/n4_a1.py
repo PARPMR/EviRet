@@ -8,6 +8,7 @@ import torch
 from torch.utils.data import Dataset
 
 from retention_moe.cfp_hi.features import lifetime_measurements
+from retention_moe.cfp_hi.weak_labels import weak_labels
 from retention_moe.data.retnet_dataset import full_history_indices
 from retention_moe.models.shared.rul_cdf import crps_matrix
 from retention_moe.statistics.bfre import BFRE
@@ -135,6 +136,9 @@ class LifetimeWindows(Dataset):
             else:
                 # A2B changes the query time and A2C changes the clock at every step.
                 terms = dict(rul=y, known=known, **vars(conditional))
+            if self.training and hasattr(cfg, "aux_variant"):
+                terms.update(weak_labels(data, anchors, window_h=cfg.hi_window_h, tau_h=cfg.hi_tau_h))
+                terms.update(device_index=np.full(len(anchors), i), anchor_time_h=data.time[anchors])
             np.savez(path, training_ids=stats.training_ids, features=features, statistics_ms=self.statistics_ms[name],
                      anchors=anchors, base=base, **terms)
             self.records[name] = (device, features, base, terms)
@@ -162,6 +166,8 @@ class LifetimeWindows(Dataset):
             gamma = {key: terms[key] for key in ("growth", "scale", "weights")}
             gamma.update(rate=terms["rate"][j], gap=terms["gap"][j])
             result.update(rul=terms["rul"][j], known=terms["known"][j], gamma=gamma)
+            if "hi_valid" in terms:
+                result.update({k: terms[k][j] for k in ("cfp", "hi", "hi_valid", "device_index", "anchor_time_h")})
         if not self.training or not self.beta_cache:
             result["base"] = base[j]
         return result

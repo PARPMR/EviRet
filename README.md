@@ -1,4 +1,6 @@
-# EviRet · N4-A2C、N4-A2B、N4-A1 与 N3-A3
+# EviRet · N4-A3、N4-A2C、N4-A2B、N4-A1 与 N3-A3
+
+[N4-A3 实验方案与运行指南](docs/N4-A3/README.md) 介绍训练期的 CFP–HI 辅助监督、单向梯度投影、两项消融和五组 A2C 配对汇总。单组入口为 `python src/run_n4_a3.py --seed 42`。
 
 [N4-A2C-HYPER 运行指南](docs/N4-A2C-HYPER/README.md) 介绍一个 Optuna Study 联合优化五组验证集的平均 MAE 和 CRPS、SQLite 续跑、独立 CQR 和原 A2C 同锚点对比。`python src/run_n4_a2c_hyper.py` 一次运行五组，共享一套超参数，保留五份权重。
 
