@@ -1,5 +1,7 @@
 # EviRet · N4-A2C、N4-A2B、N4-A1 与 N3-A3
 
+[N4-A2C-HYPER 运行指南](docs/N4-A2C-HYPER/README.md) 介绍五组独立 Optuna 搜索、SQLite 续跑、验证集 MAE 与 CRPS 的 Pareto 选模、独立 CQR 和原 A2C 同锚点对比。入口为 `python src/run_n4_a2c_hyper.py --seed 42`。
+
 [N4-A2C 运行指南](docs/N4-A2C/README.md) 介绍条件 Gamma 速率与尺度修正、速率消融、逐器件绝对偏差及同锚点 A2B 对比。单轮冒烟使用 `python src/run_n4_a2c.py --seed 42 --smoke all`。
 
 [N4-A2B 运行指南](docs/N4-A2B/README.md) 包含单调时间变换、A2B-μ 消融、独立器件 CQR 和验证集与测试集的分开汇总。入口为 `python src/run_n4_a2b.py --seed 42`，默认输出至 `runs/N4-A2B/`。

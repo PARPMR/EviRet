@@ -19,7 +19,9 @@ from retention_moe.training.dynamic_weighting import (
     validate_dynamic_weighting,
 )
 from retention_moe.training.losses import n4_objective, weibull_training_loss
-from retention_moe.training.optimization import EarlyStopping, TaskOptimizer, current_lr, move_batch_to_device, save_json
+from retention_moe.training.optimization import (
+    EarlyStopping, TaskOptimizer, current_lr, move_batch_to_device, save_json, step_scheduler,
+)
 from retention_moe.training.shape_crps import ShapeCRPSWeights
 
 PREFIXES = {
@@ -61,33 +63,51 @@ def owner(name):
     return group
 
 
-def train_n4_lifetime(model, train, val, cfg, directory):
+def _search_scheduler(optimizer, cfg):
+    if cfg.lr_scheduler == "plateau":
+        return torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, patience=cfg.lr_patience, factor=0.5, threshold=0., min_lr=cfg.lr * .01)
+    if cfg.lr_scheduler == "cosine":
+        return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=100, eta_min=cfg.lr * .01)
+
+
+def train_n4_lifetime(model, train, val, cfg, directory, *, log_every=1, tune=False):
     """One optimizer for both corrections. Restore the best validation objective."""
     params = [p for p in model.lifetime.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
+    scheduler = _search_scheduler(optimizer, cfg) if tune else None
     generator = torch.Generator().manual_seed(cfg.train_seed)
-    train_loader = torch.utils.data.DataLoader(train, cfg.batch_size, shuffle=True, generator=generator)
-    val_loader = torch.utils.data.DataLoader(val, cfg.batch_size)
+    # The CUDA probe chooses a divisor of the logical batch size.
+    size = min(cfg.batch_size, cfg.micro_batch_size) if tune else cfg.batch_size
+    train_loader = torch.utils.data.DataLoader(train, size, shuffle=True, generator=generator)
+    val_loader = torch.utils.data.DataLoader(val, size)
     checkpoint = directory / "lifetime.pt"
 
     def epoch(loader, training):
         model.train(training)
         totals = defaultdict(float)
+        seen = 0
         for batch in loader:
             batch = move_batch_to_device(batch, model.grid.device)
+            n = len(batch["history"])
             with torch.set_grad_enabled(training):
-                if training:
+                if training and seen % cfg.batch_size == 0:
                     optimizer.zero_grad(set_to_none=True)
+                    group_size = min(cfg.batch_size, len(loader.dataset) - seen)
                 outputs = model(batch, summarize=False)
                 parts = n4_objective(outputs, batch, model.scores(outputs, batch), getattr(cfg, "correction_l2", 0.))
                 if not torch.isfinite(parts["loss"]):
                     raise FloatingPointError(f"Non-finite N4-{model.variant} loss.")
+                seen += n
                 if training:
-                    parts["loss"].backward()
-                    torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip, error_if_nonfinite=True)
-                    optimizer.step()
+                    (parts["loss"] * (n / group_size)).backward()
+                    if seen % cfg.batch_size == 0 or seen == len(loader.dataset):
+                        torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip, error_if_nonfinite=True)
+                        optimizer.step()
             for key, value in parts.items():
-                totals[key] += value.item() * len(batch["history"]) / len(loader.dataset)
+                totals[key] += value.item() * n / len(loader.dataset)
+        if tune and not training:
+            totals["loss"] = totals["nll"] + totals["crps_h"] / 100.
         return dict(totals)
 
     best, best_epoch = float("inf"), 0
@@ -95,14 +115,20 @@ def train_n4_lifetime(model, train, val, cfg, directory):
     for step in range(1, cfg.epochs + 1):
         train_metrics = epoch(train_loader, True)
         val_metrics = epoch(val_loader, False)
-        history.append(dict(epoch=step, train=train_metrics, val=val_metrics))
+        history.append(dict(epoch=step, lr=current_lr(optimizer), train=train_metrics, val=val_metrics))
         if val_metrics["loss"] < best:
             best, best_epoch = val_metrics["loss"], step
             torch.save(dict(epoch=step, state_dict=model.lifetime.state_dict()), checkpoint)
-        save_json(directory / "training.json", dict(best_epoch=best_epoch, history=history))
-        print(f"Epoch {step} train={train_metrics['loss']:.5f} val={val_metrics['loss']:.5f} "
-              f"best={best_epoch}", flush=True)
-        if step - best_epoch >= cfg.patience:
+        pending = directory / "training.tmp"
+        save_json(pending, dict(best_epoch=best_epoch, history=history))
+        pending.replace(directory / "training.json")
+        stop = step - best_epoch >= cfg.patience
+        if log_every and (step == 1 or step % log_every == 0 or step == cfg.epochs or stop):
+            print(f"Epoch {step}/{cfg.epochs} lr={optimizer.param_groups[0]['lr']:.3g} "
+                  f"train={train_metrics['loss']:.5f} val={val_metrics['loss']:.5f} "
+                  f"best={best_epoch} ({best:.5f})", flush=True)
+        step_scheduler(scheduler, val_metrics["loss"])
+        if stop:
             break
     saved = torch.load(checkpoint, map_location=model.grid.device, weights_only=True)
     model.lifetime.load_state_dict(saved["state_dict"])

@@ -149,7 +149,8 @@ def replot_experiment(root, directory):
     plot_run(directory, cfg, val.dataset, test.dataset, config.get("variant", "A1"))
 
 
-def run_experiment(root, directory, seed, device, smoke, settings, command, *, model_class=N4A1):
+def run_experiment(root, directory, seed, device, smoke, settings, command, *, model_class=N4A1, log_every=1,
+                   selected=None):
     name = f"seed_{seed}"
     original = json.loads((root / "configs" / f"{name}.json").read_text(encoding="utf-8"))
     feature_dir = root / original["feature_dir"]
@@ -178,6 +179,16 @@ def run_experiment(root, directory, seed, device, smoke, settings, command, *, m
     grid, edge_indices = integration_grid(cfg)
     set_seed(cfg.train_seed)
     model = model_class(trajectory, cfg, grid, edge_indices).to(archive.device)
+    if selected is not None:
+        saved = torch.load(directory / "lifetime.pt", map_location=archive.device, weights_only=True)
+        if saved["epoch"] != selected["best_epoch"] or saved["trial"] != selected["trial"]:
+            raise ValueError("Selected trial and lifetime checkpoint differ.")
+        model.lifetime.load_state_dict(saved["state_dict"])
+        model.variant = selected["variant"]
+        model.eval()
+        # Keep the archived trajectory's evaluation batch size across all searches.
+        cfg.batch_size = original["batch_size"]
+        config.update(trial=selected["trial"], evaluation_batch_size=cfg.batch_size)
     use_cqr = isinstance(model, (N4A2B, N4A2C))
     if use_cqr:
         config["variant"] = model.variant
@@ -186,18 +197,23 @@ def run_experiment(root, directory, seed, device, smoke, settings, command, *, m
         check_calibration_devices(split, [] if loader is None else [d.sample_id for d in loader.dataset.devices])
     save_json(directory / "config.json", config)
     cache = directory / "cache"
-    print(f"{name}: fitting statistical models on training devices", flush=True)
-    folds = fit_folds(archive.train_loader.dataset, schema, fractions, cache)
-    np.savez(cache / "grid.npz", grid=grid, edge_indices=edge_indices)
+    if selected is None:
+        print(f"{name}: fitting statistical models on training devices", flush=True)
+    folds = fit_folds(archive.train_loader.dataset, schema, fractions, cache, reuse=selected is not None)
+    if selected is None:
+        np.savez(cache / "grid.npz", grid=grid, edge_indices=edge_indices)
 
     def windows(role):
         dataset = getattr(archive, role + "_loader").dataset
         return LifetimeWindows(dataset, role, cfg, schema, fractions, folds, grid, cache / role,
-                               quick=smoke == "quick", beta_cache=not use_cqr)
+                               quick=smoke == "quick", beta_cache=not use_cqr, reuse=selected is not None)
 
-    train, val = windows("train"), windows("val")
-    print(f"Training on {len(train)} anchors, validating on {len(val)}", flush=True)
-    train_n4_lifetime(model, train, val, cfg, directory)
+    if selected is None:
+        train, val = windows("train"), windows("val")
+        print(f"Training on {len(train)} anchors, validating on {len(val)}", flush=True)
+        train_n4_lifetime(model, train, val, cfg, directory, log_every=log_every)
+    else:
+        val = windows("val")
     fits = None
     if use_cqr:
         fits = evaluate(archive, fusion, model, windows("calibration"), cfg, directory / "calibration", folds[None])

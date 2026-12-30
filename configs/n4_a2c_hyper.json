@@ -1,0 +1,25 @@
+{
+  "trials": 100,
+  "startup_trials": 15,
+  "space": {
+    "d_model": [96, 128, 192, 256, 384, 512],
+    "e_layers": [1, 2, 3],
+    "batch_size": [4, 8, 16],
+    "lr": [0.00001, 0.00003, 0.00005, 0.0001, 0.0002, 0.0003, 0.0005, 0.0007, 0.001],
+    "dropout": [0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40],
+    "weight_decay": [0.000001, 0.00001, 0.0001, 0.001, 0.01],
+    "correction_l2": [0.0001, 0.0003, 0.001, 0.003, 0.01, 0.03, 0.1, 0.3],
+    "lr_scheduler": ["none", "plateau", "cosine"]
+  },
+  "plateau_patience": [2, 5],
+  "first_trial": {
+    "d_model": 128,
+    "e_layers": 2,
+    "batch_size": 8,
+    "lr": 0.0003,
+    "dropout": 0.15,
+    "weight_decay": 0.0001,
+    "correction_l2": 0.01,
+    "lr_scheduler": "none"
+  }
+}

@@ -72,7 +72,7 @@ def matched_model(folder, old, role, variant, archived):
             if archived == "A1":
                 for key in ("trajectory_rmse", "trajectory_mae"):
                     rows.loc[name, key] = current.loc[name, key]
-    if archived == "A2B":
+    if archived in ("A2B", "A2C"):
         rows["abs_bias_h"] = rows["bias_h"].abs()
     return rows.drop(columns=["anchors", "late_anchors"]).groupby(["seed", "variant"], as_index=False).mean()
 

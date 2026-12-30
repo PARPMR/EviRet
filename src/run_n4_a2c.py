@@ -27,9 +27,12 @@ def main():
                         help="Run one epoch on two windows per device or on all windows")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--rate-only", action="store_true", help="Fix c=0 for A2C-rate")
+    parser.add_argument("--log-every", type=int, default=10, help="Print epoch metrics every N epochs (0 disables)")
     parser.add_argument("--plot-only", action="store_true", help="Redraw both splits without weights")
     parser.add_argument("--output-root", type=Path)
     args = parser.parse_args()
+    if args.log_every < 0:
+        parser.error("--log-every must be nonnegative.")
     settings = json.loads((ROOT / "configs" / "n4_a2c.json").read_text(encoding="utf-8"))
     if args.rate_only:
         settings["rate_only"] = True
@@ -55,7 +58,9 @@ def main():
         command += f" --smoke {args.smoke}"
     if settings["rate_only"]:
         command += " --rate-only"
-    run_experiment(ROOT, directory, args.seed, args.device, args.smoke, settings, command, model_class=N4A2C)
+    command += f" --log-every {args.log_every}"
+    run_experiment(ROOT, directory, args.seed, args.device, args.smoke, settings, command,
+                   model_class=N4A2C, log_every=args.log_every)
 
 
 if __name__ == "__main__":

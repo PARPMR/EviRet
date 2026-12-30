@@ -1,4 +1,5 @@
 """Device-wise cross fitting and prefix sampling for N4 lifetime models."""
+import json
 from dataclasses import asdict, dataclass
 from time import perf_counter
 
@@ -35,6 +36,13 @@ class Statistics:
         clock = GammaClock.fit(measurements, bfre, schema.criterion_indices)
         return cls(bfre, clock, tuple(d.name for d in measurements))
 
+    @classmethod
+    def load(cls, path):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        bfre = BFRE(**{k: np.asarray(v) for k, v in data["bfre"].items()})
+        clock = GammaClock(**{k: np.asarray(v) for k, v in data["clock"].items()})
+        return cls(bfre, clock, tuple(data["training_ids"]))
+
     def predict(self, data, schema, anchors, cfg, grid):
         if data.name in self.training_ids:
             raise ValueError(f"{data.name}: statistical fit contains the prediction device.")
@@ -45,15 +53,24 @@ class Statistics:
         return history.features[:, :len(schema.candidates)], base, conditional
 
 
-def fit_folds(train, schema, fractions, directory):
+def fit_folds(train, schema, fractions, directory, *, reuse=False):
+    ids = [d.sample_id for d in train.devices]
+    paths = {held: directory / f"fit_{'full' if held is None else 'without_' + held}.json"
+             for held in [*ids, None]}
+    if reuse and all(path.exists() for path in paths.values()):
+        folds = {held: Statistics.load(path) for held, path in paths.items()}
+        for held, stats in folds.items():
+            if stats.training_ids != tuple(name for name in ids if name != held):
+                raise ValueError(f"Unexpected training devices in {paths[held]}.")
+        return folds
     measurements = []
     for d in train.devices:
         stop = np.searchsorted(d.events, d.failure_time_h) if d.event_observed_device else None
         measurements.append(lifetime_measurements(d, schema, fractions, stop=stop))
     folds = {}
-    for held in [d.name for d in measurements] + [None]:
+    for held, path in paths.items():
         fitted = Statistics.fit([d for d in measurements if d.name != held], schema)
-        save_json(directory / f"fit_{'full' if held is None else 'without_' + held}.json", asdict(fitted))
+        save_json(path, asdict(fitted))
         folds[held] = fitted
     return folds
 
@@ -75,7 +92,7 @@ class LifetimeWindows(Dataset):
     """Store per-device arrays once. Materialize only the sampled prefixes per batch."""
 
     def __init__(self, source, role, cfg, schema, fractions, folds, grid, directory, quick=False,
-                 *, beta_cache=True):
+                 *, beta_cache=True, reuse=False):
         self.source = source
         self.role = role
         self.training = role == "train"
@@ -93,8 +110,19 @@ class LifetimeWindows(Dataset):
                 indices = [indices[0], indices[-1]] if self.training and len(indices) > 1 else indices[:2]
             self.indices[name] = indices
             anchors = np.array([source.index[j][1] + source.seq_len - 1 for j in indices])
-            data = lifetime_measurements(device, schema, fractions, stop=anchors[-1] + 1)
             stats = folds[name if self.training else None]
+            path = directory / f"{name}.npz"
+            self.rows.extend((name, j, anchor) for j, anchor in enumerate(anchors))
+            if reuse and path.exists():
+                with np.load(path) as saved:
+                    np.testing.assert_array_equal(saved["anchors"], anchors)
+                    np.testing.assert_array_equal(saved["training_ids"], stats.training_ids)
+                    self.statistics_ms[name] = float(saved["statistics_ms"])
+                    keys = set(saved.files) - {"anchors", "training_ids", "statistics_ms", "features", "base"}
+                    terms = {k: saved[k] for k in keys}
+                    self.records[name] = (device, saved["features"], saved["base"], terms)
+                continue
+            data = lifetime_measurements(device, schema, fractions, stop=anchors[-1] + 1)
             start = perf_counter()
             features, base, conditional = stats.predict(data, schema, anchors, cfg, grid)
             self.statistics_ms[name] = 1000 * (perf_counter() - start) / len(indices)
@@ -107,10 +135,9 @@ class LifetimeWindows(Dataset):
             else:
                 # A2B changes the query time and A2C changes the clock at every step.
                 terms = dict(rul=y, known=known, **vars(conditional))
-            np.savez(directory / f"{name}.npz", training_ids=stats.training_ids, features=features,
+            np.savez(path, training_ids=stats.training_ids, features=features, statistics_ms=self.statistics_ms[name],
                      anchors=anchors, base=base, **terms)
             self.records[name] = (device, features, base, terms)
-            self.rows.extend((name, j, anchor) for j, anchor in enumerate(anchors))
         self.weights = {name: len(self.rows) / (len(self.indices) * len(indices))
                         for name, indices in self.indices.items()}
 

@@ -34,6 +34,8 @@ python src/run_n4_a2c.py --seed 42 --device cuda:0 --smoke all
 
 ### 单组正式训练与消融
 
+默认在第 1 轮、每 10 轮和最后一轮（含早停）打印训练进度。`--log-every 5` 可改为每 5 轮，`--log-every 0` 关闭轮次打印。`training.json` 始终保留每轮指标。
+
 以下两条命令分别启动完整模型与 A2C-rate。消融冻结第二个读出头并固定 $c_t=0$，其余训练和校准流程相同。
 
 ```powershell

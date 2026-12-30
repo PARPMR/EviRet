@@ -7,7 +7,7 @@ name = "eviret"
 version = "0.1.0"
 description = "EviRet N3-A3 research checkout for SiC MOSFET lifetime prediction"
 requires-python = ">=3.10"
-dependencies = ["numpy", "scipy", "torch>=2.6", "matplotlib", "tqdm", "filelock", "pandas"]
+dependencies = ["numpy", "scipy", "torch>=2.6", "matplotlib", "tqdm", "filelock", "pandas", "optuna>=4.2,<5"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
