@@ -1,4 +1,4 @@
-"""Independent, resumable multi-objective studies for the N4-A2C lifetime branch."""
+"""One multi-objective study, with separate N4-A2C fits for each device split."""
 import json
 import shutil
 from datetime import timedelta
@@ -10,7 +10,9 @@ import torch
 from optuna.trial import TrialState
 from torch.utils.data import DataLoader
 
-from retention_moe.analysis.n4_a2c_hyper import INTERRUPTED, OBJECTIVES, VARIANT, export_trials, validation_metrics
+from retention_moe.analysis.n4_a2c_hyper import (
+    INTERRUPTED, OBJECTIVES, VARIANT, export_trials, validation_metrics,
+)
 from retention_moe.cfp_hi.schema import LifetimeSchema
 from retention_moe.configuration import window_stride
 from retention_moe.data.device_split import make_device_split
@@ -26,49 +28,53 @@ def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def search_plan(root, seed, smoke):
-    configs = root / "configs"
-    original = _read(configs / f"seed_{seed}.json")
-    settings = _read(configs / "n4_a2c.json")
-    hyper = _read(configs / "n4_a2c_hyper.json")
-    if smoke:
-        settings["epochs"] = 1
-        hyper["trials"] = 2
+def _split_plan(root, seed):
+    original = _read(root / "configs" / f"seed_{seed}.json")
     manifest = _read(root / original["feature_dir"] / "device_split.json")
     split = manifest["device_split"]
     names = [name for role in ("train", "val", "calibration", "test") for name in split[role]]
     if original["seed"] != seed or split != make_device_split(names, SimpleNamespace(**original)):
         raise ValueError(f"Unexpected split for seed {seed}.")
-    return dict(seed=seed, smoke=smoke, seed_config=original, n4=settings, hyper=hyper, split=split,
+    return dict(seed=seed, seed_config=original, split=split,
                 export_id=manifest["feature_export_id"], fractions=manifest["precursor_threshold_fractions"],
                 time_scale=manifest.get("time_scale"))
 
 
-def search_windows(root, directory, plan):
-    cfg = SimpleNamespace(**(plan["seed_config"] | plan["n4"]))
+def search_plan(root, seeds, smoke):
+    settings = _read(root / "configs" / "n4_a2c.json")
+    hyper = _read(root / "configs" / "n4_a2c_hyper.json")
+    if smoke:
+        settings["epochs"] = 1
+        hyper["trials"] = 2
+        seeds = (42,)
+    return dict(smoke=smoke, n4=settings, hyper=hyper, splits=[_split_plan(root, seed) for seed in seeds])
+
+
+def search_windows(root, directory, plan, group):
+    cfg = SimpleNamespace(**(group["seed_config"] | plan["n4"]))
     schema = LifetimeSchema(tuple(cfg.candidates), tuple(cfg.failure_criteria))
-    cache = directory / "cache"
+    cache = directory / f"seed_{group['seed']}" / "cache"
 
     def source(role):
         devices = []
-        for name in plan["split"][role]:
+        for name in group["split"][role]:
             path = root / cfg.feature_dir / f"{name}_hi_prior.npz"
-            device = load_device_npz(path, expected_export_id=plan["export_id"])
+            device = load_device_npz(path, expected_export_id=group["export_id"])
             if device.sample_id != name or device.split_role != role:
                 raise ValueError(f"{path}: unexpected {role} device.")
             devices.append(device)
         return RetNetWindowDataset(devices, cfg.seq_len, cfg.label_len, cfg.pred_len,
                                    stride=window_stride(vars(cfg), role), time_norm_h=cfg.time_norm_h,
-                                   token_gap_norm_h=plan["time_scale"])
+                                   token_gap_norm_h=group["time_scale"])
 
     train, val = source("train"), source("val")
-    folds = fit_folds(train, schema, plan["fractions"], cache, reuse=True)
+    folds = fit_folds(train, schema, group["fractions"], cache, reuse=True)
     grid, edges = integration_grid(cfg)
     if not (cache / "grid.npz").exists():
         np.savez(cache / "grid.npz", grid=grid, edge_indices=edges)
 
     def windows(dataset, role):
-        return LifetimeWindows(dataset, role, cfg, schema, plan["fractions"], folds, grid, cache / role,
+        return LifetimeWindows(dataset, role, cfg, schema, group["fractions"], folds, grid, cache / role,
                                quick=plan["smoke"], beta_cache=False, reuse=True)
 
     return windows(train, "train"), windows(val, "val")
@@ -114,7 +120,8 @@ def preflight(directory, train, plan, device):
     size = largest["batch_size"]
     report = dict(device=device, **largest)
     if device.startswith("cuda"):
-        cfg = SimpleNamespace(**(plan["seed_config"] | _settings(plan, hyper["first_trial"] | largest, size)))
+        settings = _settings(plan, hyper["first_trial"] | largest, size)
+        cfg = SimpleNamespace(**(plan["splits"][0]["seed_config"] | settings))
         torch.cuda.empty_cache()
         free, total = torch.cuda.mem_get_info(device)
         report.update(free_bytes=free, total_bytes=total, gpu=torch.cuda.get_device_name(device))
@@ -147,113 +154,137 @@ def _folder(directory, number):
 
 def clean_weights(directory, keep):
     retained = {_folder(directory, number) for number in keep}
-    for path in (directory / "trials").glob("trial_*/lifetime.pt"):
-        if path.parent not in retained:
+    for path in (directory / "trials").glob("trial_*/seed_*/lifetime.pt"):
+        if path.parent.parent not in retained:
             path.unlink()
 
 
-def _train_trial(trial, folder, plan, train, val, device, micro_batch, log_every):
-    params = suggest(trial, plan["hyper"])
-    cfg = SimpleNamespace(**(plan["seed_config"] | _settings(plan, params, micro_batch)))
+def _train_seed(cfg, folder, train, val, device, log_every):
     model = _lifetime(cfg, device)
     train_n4_lifetime(model, train, val, cfg, folder, log_every=log_every, tune=True)
     return validation_metrics(model, val, cfg)
 
 
-def _record_epochs(trial, folder):
+def _epochs(folder):
     log = _read(folder / "training.json")
-    trial.set_user_attr("best_epoch", log["best_epoch"])
-    trial.set_user_attr("epochs", len(log["history"]))
+    info = dict(best_epoch=log["best_epoch"], epochs=len(log["history"]))
     if log["best_epoch"]:
         best = log["history"][log["best_epoch"] - 1]
-        trial.set_user_attr("val_loss", best["val"]["loss"])
+        info["val_loss"] = best["val"]["loss"]
+    return info
 
 
-def _progress(study, trial, seed, budget, count):
+def _progress(study, trial, budget, count):
     finished = [t for t in study.trials if t.state.is_finished()]
     seconds = trial.duration.total_seconds()
     eta = (budget - len(finished)) * sum(t.duration.total_seconds() for t in finished) / len(finished)
     info = trial.user_attrs
+    epochs = " ".join(f"{seed}={row['best_epoch']}/{row['epochs']}"
+                      for seed, row in info.get("per_seed", {}).items())
     mae, crps = trial.values or (float("nan"), float("nan"))
     reason = info.get("failure", INTERRUPTED if trial.state == TrialState.FAIL else "")
-    print(f"seed={seed} {len(finished)}/{budget} trial={trial.number} {trial.state.name} "
-          f"best/epochs={info.get('best_epoch', 0)}/{info.get('epochs', 0)} "
-          f"MAE={mae:.4f} CRPS={crps:.4f} Pareto={count} time={seconds:.1f}s "
-          f"ETA={timedelta(seconds=round(eta))} {reason}".rstrip(), flush=True)
+    print(f"{len(finished)}/{budget} trial={trial.number} {trial.state.name} "
+          f"seed(best/epochs) {epochs} mean_MAE={mae:.4f} mean_CRPS={crps:.4f} "
+          f"Pareto={count} time={seconds:.1f}s ETA={timedelta(seconds=round(eta))} {reason}".rstrip(),
+          flush=True)
 
 
-def run_trial(study, directory, plan, train, val, device, micro_batch, log_every):
+def _complete_trial(study, trial, per_seed):
+    """Give each split equal weight regardless of its validation window count."""
+    values = np.array([[row[k] for k in OBJECTIVES] for row in per_seed.values()])
+    if len(values) > 1:
+        for key, std in zip(OBJECTIVES, values.std(axis=0, ddof=1)):
+            trial.set_user_attr(f"{key}_std", float(std))
+    return study.tell(trial, values.mean(axis=0).tolist())
+
+
+def run_trial(study, directory, plan, windows, device, micro_batch, log_every):
     trial = study.ask()
-    folder = _folder(directory, trial.number)
-    save_json(folder / "training.json", dict(best_epoch=0, history=[]))
+    params = suggest(trial, plan["hyper"])
+    settings = _settings(plan, params, micro_batch)
+    per_seed = {}
     interrupted = False
-    try:
-        metrics = _train_trial(trial, folder, plan, train, val, device, micro_batch, log_every)
-    except (ValueError, RuntimeError, ArithmeticError, KeyboardInterrupt) as exc:
-        trial.set_user_attr("failure", f"{type(exc).__name__}: {' '.join(str(exc).splitlines())}")
-        interrupted = isinstance(exc, KeyboardInterrupt)
-        metrics = None
-    _record_epochs(trial, folder)
-    if metrics is None:
-        result = study.tell(trial, state=TrialState.FAIL)
-        if device.startswith("cuda"):
-            torch.cuda.empty_cache()
+    for split in plan["splits"]:
+        seed = split["seed"]
+        cfg = SimpleNamespace(**(split["seed_config"] | settings))
+        folder = _folder(directory, trial.number) / f"seed_{seed}"
+        save_json(folder / "training.json", dict(best_epoch=0, history=[]))
+        if log_every:
+            print(f"trial={trial.number} seed={seed}", flush=True)
+        try:
+            metrics = _train_seed(cfg, folder, *windows[seed], device, log_every)
+        except (ValueError, RuntimeError, ArithmeticError, KeyboardInterrupt) as exc:
+            reason = f"seed={seed} {type(exc).__name__}: {' '.join(str(exc).splitlines())}"
+            trial.set_user_attr("failure", reason)
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            metrics = None
+        per_seed[str(seed)] = _epochs(folder) | (metrics or {})
+        trial.set_user_attr("per_seed", per_seed.copy())
+        if metrics is None:
+            result = study.tell(trial, state=TrialState.FAIL)
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            break
     else:
-        for key, value in metrics.items():
-            trial.set_user_attr(key, value)
-        result = study.tell(trial, [metrics[k] for k in OBJECTIVES])
+        result = _complete_trial(study, trial, per_seed)
     front = {t.number for t in study.best_trials}
     clean_weights(directory, front)
-    _progress(study, result, plan["seed"], plan["hyper"]["trials"], len(front))
+    _progress(study, result, plan["hyper"]["trials"], len(front))
     if interrupted:
         raise KeyboardInterrupt
 
 
 def _lock_selection(directory, plan, trial):
-    folder = _folder(directory, trial.number)
     size = _read(directory / "preflight.json")["micro_batch_size"]
     settings = _settings(plan, trial.params, size)
-    saved = torch.load(folder / "lifetime.pt", map_location="cpu", weights_only=True)
-    torch.save(dict(saved, trial=trial.number), directory / "lifetime.pt")
-    saved = torch.load(directory / "lifetime.pt", map_location="cpu", weights_only=True)
-    cfg = SimpleNamespace(**(plan["seed_config"] | settings))
-    _lifetime(cfg, "cpu").lifetime.load_state_dict(saved["state_dict"])
-    if saved["epoch"] != trial.user_attrs["best_epoch"]:
-        raise ValueError("Selected epoch and checkpoint differ.")
-    shutil.copyfile(folder / "training.json", directory / "training.json")
-    selected = dict(seed=plan["seed"], variant=VARIANT, trial=trial.number, params=trial.params,
-                    n4=settings, **trial.user_attrs)
+    selected = dict(variant=VARIANT, trial=trial.number, params=trial.params, n4=settings,
+                    **dict(zip(OBJECTIVES, trial.values)), **trial.user_attrs)
+    for split in plan["splits"]:
+        seed = split["seed"]
+        folder = _folder(directory, trial.number) / f"seed_{seed}"
+        target = directory / f"seed_{seed}"
+        saved = torch.load(folder / "lifetime.pt", map_location="cpu", weights_only=True)
+        torch.save(dict(saved, seed=seed, trial=trial.number), target / "lifetime.pt")
+        saved = torch.load(target / "lifetime.pt", map_location="cpu", weights_only=True)
+        cfg = SimpleNamespace(**(split["seed_config"] | settings))
+        _lifetime(cfg, "cpu").lifetime.load_state_dict(saved["state_dict"])
+        if saved["epoch"] != selected["per_seed"][str(seed)]["best_epoch"]:
+            raise ValueError(f"seed={seed}: selected epoch and checkpoint differ.")
+        shutil.copyfile(folder / "training.json", target / "training.json")
+    # Commit the shared selection only after all five checkpoints have loaded successfully.
     pending = directory / "selected.tmp"
     save_json(pending, selected)
     pending.replace(directory / "selected.json")
     clean_weights(directory, set())
-    print(f"seed={plan['seed']} selected trial={trial.number} epoch={saved['epoch']}", flush=True)
+    print(f"Selected trial={trial.number} mean_MAE={trial.values[0]:.4f} mean_CRPS={trial.values[1]:.4f}",
+          flush=True)
     return selected
 
 
 def search(root, directory, plan, device, log_every=0, max_trials=None):
-    """The caller holds the seed lock, so outstanding RUNNING trials were interrupted."""
+    """The caller holds the study lock, so outstanding RUNNING trials were interrupted."""
     optuna.logging.set_verbosity(optuna.logging.ERROR)
-    seed, hyper = plan["seed"], plan["hyper"]
+    hyper = plan["hyper"]
     budget = hyper["trials"]
-    study = optuna.create_study(study_name=f"N4-{VARIANT}-seed_{seed}", load_if_exists=True,
+    study = optuna.create_study(study_name=f"N4-{VARIANT}-joint", load_if_exists=True,
                                 storage=f"sqlite:///{(directory / 'study.sqlite3').as_posix()}",
                                 directions=["minimize", "minimize"], pruner=optuna.pruners.NopPruner())
     for t in study.get_trials(states=(TrialState.RUNNING,)):
         result = study.tell(t.number, state=TrialState.FAIL)
-        _progress(study, result, seed, budget, len(study.best_trials))
+        _progress(study, result, budget, len(study.best_trials))
     clean_weights(directory, {t.number for t in study.best_trials})
     done = sum(t.state.is_finished() for t in study.trials)
     if done < budget:
-        train, val = search_windows(root, directory, plan)
-        size = preflight(directory, train, plan, device)
+        windows = {s["seed"]: search_windows(root, directory, plan, s) for s in plan["splits"]}
+        first_train, _ = windows[plan["splits"][0]["seed"]]
+        size = preflight(directory, first_train, plan, device)
         if not study.trials:
             study.enqueue_trial(hyper["first_trial"])
         for index in range(done, min(budget, done + (max_trials or budget))):
-            # Key the sampler stream to the split and trial so SQLite restarts do not replay startup draws.
-            study.sampler = optuna.samplers.TPESampler(seed=seed * 1000 + index,
+            # A stable stream per proposal avoids replaying startup draws after a restart.
+            study.sampler = optuna.samplers.TPESampler(seed=hyper["sampler_seed"] * 1000 + index,
                                                        n_startup_trials=hyper["startup_trials"])
-            run_trial(study, directory, plan, train, val, device, size, log_every)
+            run_trial(study, directory, plan, windows, device, size, log_every)
             done += 1
     winner = export_trials(directory, study, locked=done == budget)
     if done < budget:

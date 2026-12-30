@@ -1,6 +1,7 @@
 {
   "trials": 100,
   "startup_trials": 15,
+  "sampler_seed": 42,
   "space": {
     "d_model": [96, 128, 192, 256, 384, 512],
     "e_layers": [1, 2, 3],

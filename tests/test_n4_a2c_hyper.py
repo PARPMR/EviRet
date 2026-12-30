@@ -25,6 +25,13 @@ from retention_moe.training.optimization import save_json
 from retention_moe.training.taskwise import _search_scheduler, train_n4_lifetime
 
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
+SEEDS = (42, 44, 45, 46, 47)
+
+
+def joint_plan(trials):
+    settings = json.loads((CONFIGS / "n4_a2c_hyper.json").read_text())
+    splits = [dict(seed=s, seed_config=dict(seed=s, train_seed=42)) for s in SEEDS]
+    return dict(splits=splits, n4={}, hyper=dict(settings, trials=trials))
 
 
 class ToyLifetime(torch.nn.Module):
@@ -109,33 +116,55 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(flat.trial.iloc[0], 2)
 
     def test_sqlite_resume_interrupted_trial_and_remaining_budget(self):
-        settings = json.loads((CONFIGS / "n4_a2c_hyper.json").read_text())
-        plan = dict(seed=42, hyper=dict(settings, trials=3))
+        plan = joint_plan(3)
+        calls = []
 
-        def simulate(trial, folder, *args):
-            self.assertIsInstance(trial.study.sampler, optuna.samplers.TPESampler)
-            self.assertIsInstance(trial.study.pruner, optuna.pruners.NopPruner)
-            hyper.suggest(trial, settings)
-            (folder / "lifetime.pt").touch()
-            return dict(mae_h=2. + trial.number, crps_h=1.)
+        def simulate(cfg, folder, *args):
+            i = SEEDS.index(cfg.seed)
+            calls.append((cfg.seed, cfg.d_model, cfg.lr, cfg.train_seed))
+            # The second proposal wins seed 42 alone but loses on the five-split means.
+            first = folder.parent.name == "trial_000"
+            epoch = i + 1
+            save_json(folder / "training.json", dict(best_epoch=epoch, history=[dict(val={"loss": 1.})] * epoch))
+            state = {"weight": torch.tensor([[float(cfg.seed if first else -1)]])}
+            torch.save(dict(epoch=epoch, state_dict=state), folder / "lifetime.pt")
+            if first:
+                return dict(mae_h=2. + i, crps_h=10. - i)
+            return dict(mae_h=1. if i == 0 else 8., crps_h=1. if i == 0 else 11.)
+
+        def windows(root, directory, plan, split):
+            (directory / f"seed_{split['seed']}").mkdir(exist_ok=True)
+            return None, None
 
         # Optuna treats braces in some Windows TEMP paths as storage URL placeholders.
         with TemporaryDirectory(dir=Path.cwd()) as tmp, redirect_stdout(StringIO()), \
-                patch.object(hyper, "search_windows", return_value=(None, None)), \
-                patch.object(hyper, "_train_trial", simulate), patch.object(hyper, "_lock_selection") as lock:
+                patch.object(hyper, "search_windows", windows), patch.object(hyper, "_train_seed", simulate), \
+                patch.object(hyper, "_lifetime", side_effect=lambda cfg, device: ToyLifetime()):
             root = Path(tmp)
-            hyper.search(root, root, plan, "cpu", max_trials=1)
-            lock.assert_not_called()
-            study = optuna.load_study(study_name=f"N4-{VARIANT}-seed_42",
+            self.assertIsNone(hyper.search(root, root, plan, "cpu", max_trials=1))
+            self.assertFalse((root / "selected.json").exists())
+            self.assertEqual(len(list(root.rglob("*.pt"))), 5)
+            study = optuna.load_study(study_name=f"N4-{VARIANT}-joint",
                                       storage=f"sqlite:///{(root / 'study.sqlite3').as_posix()}")
-            self.assertEqual(study.trials[0].params, settings["first_trial"])
+            self.assertEqual(study.trials[0].params, plan["hyper"]["first_trial"])
+            self.assertEqual(study.trials[0].values, [4., 8.])
             # Simulate a writer dying with one uncommitted trial and a partial checkpoint.
-            folder = hyper._folder(root, study.ask().number)
-            folder.mkdir()
+            folder = hyper._folder(root, study.ask().number) / "seed_42"
+            folder.mkdir(parents=True)
             (folder / "lifetime.pt").touch()
-            hyper.search(root, root, plan, "cpu")
+            chosen = hyper.search(root, root, plan, "cpu")
             self.assertEqual([t.state.name for t in study.trials], ["COMPLETE", "FAIL", "COMPLETE"])
-            self.assertEqual(lock.call_args.args[-1].number, 0)
+            self.assertEqual(chosen["trial"], 0)
+            self.assertAlmostEqual(chosen["mae_h_std"], np.sqrt(2.5))
+            self.assertEqual(len(calls), 10)
+            for group, trial in zip((calls[:5], calls[5:]), (study.trials[0], study.trials[2])):
+                self.assertEqual(group, [(s, trial.params["d_model"], trial.params["lr"], 42) for s in SEEDS])
+            for i, seed in enumerate(SEEDS):
+                weights = torch.load(root / f"seed_{seed}" / "lifetime.pt", weights_only=True)
+                self.assertEqual((weights["trial"], weights["seed"], weights["epoch"]), (0, seed, i+1))
+                self.assertEqual(weights["state_dict"]["weight"].item(), seed)
+            self.assertEqual(len(pd.read_csv(root / "trial_seeds.csv")), 10)
+            self.assertFalse(list((root / "trials").rglob("*.pt")))
             self.assertFalse((folder / "lifetime.pt").exists())
             self.assertIn("Interrupted", pd.read_csv(root / "trials.csv").loc[1, "failure"])
             del study
@@ -143,46 +172,52 @@ class SearchTests(unittest.TestCase):
 
     def test_failed_and_dominated_cleanup_follows_commit(self):
         study = optuna.create_study(directions=["minimize", "minimize"])
-        plan = dict(seed=42, hyper=dict(trials=4))
+        plan = joint_plan(4)
+        windows = {s: (None, None) for s in SEEDS}
 
-        def simulate(trial, folder, *args):
+        def simulate(cfg, folder, *args):
             (folder / "lifetime.pt").touch()
-            if trial.number == 2:
+            number = int(folder.parent.name.split("_")[1])
+            if number == 2 and cfg.seed == 47:
                 raise FloatingPointError("non-finite")
-            mae, crps = [(10., 11.), (1., 3.), None, (3., 1.)][trial.number]
+            mae, crps = [(10., 11.), (1., 3.), (0., 0.), (3., 1.)][number]
             return dict(mae_h=mae, crps_h=crps)
 
-        with TemporaryDirectory() as tmp, patch.object(hyper, "_train_trial", simulate), redirect_stdout(StringIO()):
+        with TemporaryDirectory() as tmp, patch.object(hyper, "_train_seed", simulate), redirect_stdout(StringIO()):
             root = Path(tmp)
             for expected in ({0}, {1}, {1}, {1, 3}):
-                hyper.run_trial(study, root, plan, None, None, "cpu", 4, 0)
+                hyper.run_trial(study, root, plan, windows, "cpu", 4, 0)
                 self.assertEqual({t.number for t in study.best_trials}, expected)
-                self.assertEqual({p.parent for p in root.rglob("*.pt")}, {hyper._folder(root, n) for n in expected})
+                retained = {hyper._folder(root, n) / f"seed_{s}" for n in expected for s in SEEDS}
+                self.assertEqual({p.parent for p in root.rglob("*.pt")}, retained)
             self.assertEqual(export_trials(root, study, locked=True), 1)
-            self.assertEqual(len(list(root.rglob("training.json"))), 4)
+            self.assertEqual(len(list(root.rglob("training.json"))), 20)
             table = pd.read_csv(root / "trials.csv")
             self.assertIn("non-finite", table.loc[2, "failure"])
+            self.assertIn("seed=47", table.loc[2, "failure"])
+            self.assertTrue(pd.isna(table.loc[2, "mae_h"]))
             self.assertEqual(pd.read_csv(root / "pareto.csv").trial.tolist(), [1, 3])
 
 
 class PairedSummaryTests(unittest.TestCase):
-    def test_different_widths_sample_std_and_unmatched_anchor(self):
-        seeds = (42, 44, 45, 46, 47)
+    def test_shared_settings_individual_epochs_sample_std_and_unmatched_anchor(self):
+        seeds = SEEDS
         info = dict(device_split=dict(val=["v"], test=["x"]), feature_export_id="export")
         sample = dict(anchor_index=[2], anchor_time_h=[3.], known=[True], rul=[5.], forecast_mu=[[2.]],
                       rul_mu=[3.], rul_interval_raw=[[2., 6.]], rul_interval_calibrated=[[1., 7.]])
         with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
             root, old = Path(tmp) / "hyper", Path(tmp) / "a2c"
+            shared = dict(rate_only=False, d_model=96)
+            per_seed = {str(s): dict(best_epoch=i+1) for i, s in enumerate(seeds)}
+            save_json(root / "selected.json", dict(trial=7, params=shared, n4=shared, per_seed=per_seed))
             for i, seed in enumerate(seeds):
                 for path, variant in ((root, VARIANT), (old, "A2C")):
                     folder = path / f"seed_{seed}"
-                    settings = dict(rate_only=False, d_model=96 if i and path == root else 128)
+                    settings = shared if path == root else dict(rate_only=False, d_model=128)
                     save_json(folder / "A0" / "split_info.json", info)
                     save_json(folder / "config.json", dict(seed=seed, n4=settings, variant=variant, smoke=None))
                     if path == root:
-                        save_json(folder / "selected.json", dict(seed=seed, trial=i, best_epoch=3,
-                                                                params=settings, n4=settings))
-                        save_json(folder / "evaluation.json", dict(seed=seed, trial=i))
+                        save_json(folder / "evaluation.json", dict(seed=seed, trial=7, best_epoch=i+1))
                     for role, name, shift in (("val", "v", 2), ("test", "x", 12)):
                         (folder / role).mkdir()
                         np.savez(folder / role / f"{name}_{variant}.npz", **sample)
@@ -190,11 +225,18 @@ class PairedSummaryTests(unittest.TestCase):
                                          mae_h=i+shift, crps_h=3., abs_bias_h=2., picp80_calibrated=1.)
                                     for v in ("A0", "A1-S", variant)], folder / role)
             summarize_seeds(root, seeds, old)
+            self.assertEqual(pd.read_csv(root / "selected_params.csv").trial.tolist(), [7])
             for role, expected in (("val", 4.), ("test", 14.)):
                 summary = pd.read_csv(root / role / "summary.csv").set_index("variant")
                 self.assertEqual(set(summary.index), {"A0", "A1-S", "A2C", VARIANT})
                 self.assertEqual(summary.loc[VARIANT, "mae_h_mean"], expected)
                 self.assertAlmostEqual(summary.loc[VARIANT, "mae_h_std"], np.sqrt(2.5))
+            config = root / "seed_42" / "config.json"
+            original = json.loads(config.read_text())
+            save_json(config, dict(original, n4=dict(shared, d_model=128)))
+            with self.assertRaisesRegex(ValueError, "inconsistent lifetime settings"):
+                summarize_seeds(root, seeds, old)
+            save_json(config, original)
             np.savez(old / "seed_42" / "val" / "v_A2C.npz", **dict(sample, anchor_index=[9]))
             with self.assertRaisesRegex(AssertionError, "unmatched anchor_index"):
                 summarize_seeds(root, seeds, old)

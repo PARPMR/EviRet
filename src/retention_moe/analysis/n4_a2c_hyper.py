@@ -60,10 +60,14 @@ def rank_front(front):
 
 def export_trials(directory, study, *, locked):
     numbers = {t.number for t in study.best_trials}
-    rows = []
+    rows, details = [], []
     for t in study.trials:
+        attrs = t.user_attrs.copy()
+        per_seed = attrs.pop("per_seed", {})
+        details.extend(dict(trial=t.number, state=t.state.name, seed=seed, **metrics)
+                       for seed, metrics in per_seed.items())
         row = dict(trial=t.number, state=t.state.name, pareto=t.number in numbers,
-                   seconds=t.duration.total_seconds() if t.duration else None, **t.params, **t.user_attrs)
+                   seconds=t.duration.total_seconds() if t.duration else None, **t.params, **attrs)
         if t.state.name == "FAIL":
             row.setdefault("failure", INTERRUPTED)
         if t.values is not None:
@@ -71,6 +75,7 @@ def export_trials(directory, study, *, locked):
         rows.append(row)
     table = pd.DataFrame(rows)
     table.to_csv(directory / "trials.csv", index=False)
+    pd.DataFrame(details).to_csv(directory / "trial_seeds.csv", index=False)
     if not numbers:
         return None
     front = rank_front(table[table.pareto])
@@ -85,8 +90,10 @@ def export_trials(directory, study, *, locked):
         if locked:
             ax.scatter(best.mae_h, best.crps_h, marker="*", s=135, color=ORANGE, edgecolor="white",
                        linewidth=.5, label=f"Selected trial {best.trial}", zorder=3)
-        ax.set(xlabel="Validation RUL MAE (h)", ylabel="Validation CRPS (h)",
-               title=f"N4-{VARIANT} · {directory.name.replace('_', ' ')}")
+        count = len(study.best_trials[0].user_attrs["per_seed"])
+        label = f"Mean over {count} splits" if count > 1 else "Seed 42 smoke test"
+        ax.set(xlabel="Mean validation RUL MAE (h)", ylabel="Mean validation CRPS (h)",
+               title=f"N4-{VARIANT} · {label}")
         ax.ticklabel_format(useOffset=False)
         ax.set_axisbelow(True)
         ax.grid()
@@ -98,20 +105,20 @@ def export_trials(directory, study, *, locked):
 
 def summarize_seeds(root, seeds, a2c_root):
     tables = {"val": [], "test": []}
-    choices = []
+    chosen = json.loads((root / "selected.json").read_text(encoding="utf-8"))
+    if set(chosen["per_seed"]) != {str(seed) for seed in seeds}:
+        raise ValueError("Expected a joint selection covering all formal splits.")
     for seed in seeds:
         folder = root / f"seed_{seed}"
         old = a2c_root / folder.name
         settings = _formal_settings(folder, seed, VARIANT)
         baseline = _formal_settings(old, seed, "A2C")
-        chosen = json.loads((folder / "selected.json").read_text(encoding="utf-8"))
         evaluated = json.loads((folder / "evaluation.json").read_text(encoding="utf-8"))
-        if evaluated != dict(seed=seed, trial=chosen["trial"]) or chosen["seed"] != seed:
+        epoch = chosen["per_seed"][str(seed)]["best_epoch"]
+        if evaluated != dict(seed=seed, trial=chosen["trial"], best_epoch=epoch):
             raise ValueError(f"{folder}: evaluation does not match the selected trial.")
         if settings != chosen["n4"] or settings["rate_only"] or baseline["rate_only"]:
             raise ValueError(f"{folder}: inconsistent lifetime settings.")
-        choices.append(dict(seed=seed, trial=chosen["trial"], best_epoch=chosen["best_epoch"],
-                            **chosen["params"]))
         for role, results in tables.items():
             table = pd.read_csv(folder / role / "comparison.csv")
             if sorted(table.variant) != ["A0", "A1-S", VARIANT] or not (table.seed == seed).all():
@@ -120,7 +127,7 @@ def summarize_seeds(root, seeds, a2c_root):
             if paired.seed.tolist() != [seed]:
                 raise ValueError(f"Wrong A2C seed for {old}.")
             results.extend([table, paired])
-    pd.DataFrame(choices).to_csv(root / "selected_params.csv", index=False)
+    pd.DataFrame([dict(trial=chosen["trial"], **chosen["params"])]).to_csv(root / "selected_params.csv", index=False)
     for role, results in tables.items():
         output = root / role
         output.mkdir(exist_ok=True)

@@ -181,8 +181,8 @@ def run_experiment(root, directory, seed, device, smoke, settings, command, *, m
     model = model_class(trajectory, cfg, grid, edge_indices).to(archive.device)
     if selected is not None:
         saved = torch.load(directory / "lifetime.pt", map_location=archive.device, weights_only=True)
-        if saved["epoch"] != selected["best_epoch"] or saved["trial"] != selected["trial"]:
-            raise ValueError("Selected trial and lifetime checkpoint differ.")
+        if saved["seed"] != seed or saved["epoch"] != selected["best_epoch"] or saved["trial"] != selected["trial"]:
+            raise ValueError("Selected split, trial or epoch differs from the lifetime checkpoint.")
         model.lifetime.load_state_dict(saved["state_dict"])
         model.variant = selected["variant"]
         model.eval()
