@@ -70,6 +70,34 @@ python src/run_n4_a3.py --seed 42 --variant no-proj
 
 每次正式运行写入相应目录的 `seed_<编号>/`。程序拒绝覆盖非空目录。另存时，对三个变体、汇总和重绘统一传入 `--output-root 路径`，该路径替换上表中的 **`runs/` 父目录**。A2C 基线目录单独用 `--a2c-root` 指定。
 
+### 学习率调度
+
+原命令默认保持固定学习率。三个变体都支持 `--lr-scheduler`，每种策略使用独立目录。以下示例分别启动完整 A3 的两种调度实验。
+
+```powershell
+python src/run_n4_a3.py --seed 42 --lr-scheduler plateau
+python src/run_n4_a3.py --seed 42 --lr-scheduler cosine
+```
+
+| 策略 | 更新规则 | 完整 A3 输出目录 |
+| --- | --- | --- |
+| `none`（默认） | 始终使用 0.0003 | `runs/N4-A3/` |
+| `plateau` | ReduceLROnPlateau 监测验证集主损失。默认 `lr_patience=3`，连续 4 轮未严格改善后，下一轮学习率减半，最低 0.000003 | `runs/lr-plateau/N4-A3/` |
+| `cosine` | CosineAnnealingLR 每轮更新一次，周期参数 `T_max=epochs`，默认 100 轮，最低 0.000003，无重启 | `runs/lr-cosine/N4-A3/` |
+
+初始学习率、最低学习率、平台期耐心值和衰减因子由 [n4_a3.json](../../configs/n4_a3.json) 控制。共享层和私有头使用同一个 AdamW。每轮验证后更新学习率，`training.json` 的 `history[].lr` 记录该轮训练实际使用的值。三种策略均保留验证集主损失连续 15 轮未改善时早停和最佳权重恢复。提前停止时，余弦调度可能尚未降到最低值。
+
+五组循环中的训练命令、汇总和重绘须使用相同的 `--lr-scheduler`。例如采用 `plateau` 时，消融、重绘和汇总命令如下。
+
+```powershell
+python src/run_n4_a3.py --seed 42 --variant cfp --lr-scheduler plateau
+python src/run_n4_a3.py --seed 42 --variant no-proj --lr-scheduler plateau
+python src/run_n4_a3.py --seed 42 --lr-scheduler plateau --plot-only
+python src/run_n4_a3.py --summarize --lr-scheduler plateau
+```
+
+汇总兼容早期未记录调度字段的固定学习率结果，并检查三个变体及各划分的调度设置是否一致。A2C 仍使用固定学习率。评估调度本身的贡献时，应对比同一 A3 变体在相同划分下的固定与调度结果。
+
 ### 单测和全窗口冒烟
 
 ```powershell

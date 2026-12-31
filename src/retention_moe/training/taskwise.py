@@ -21,7 +21,7 @@ from retention_moe.training.dynamic_weighting import (
 from retention_moe.training.hi import HIEpoch
 from retention_moe.training.losses import n4_objective, weibull_training_loss
 from retention_moe.training.optimization import (
-    EarlyStopping, TaskOptimizer, current_lr, move_batch_to_device, save_json, step_scheduler,
+    EarlyStopping, TaskOptimizer, build_scheduler, current_lr, move_batch_to_device, save_json, step_scheduler,
 )
 from retention_moe.training.shape_crps import ShapeCRPSWeights
 
@@ -77,6 +77,9 @@ def train_n4_lifetime(model, train, val, cfg, directory, *, log_every=1, tune=Fa
     params = [p for p in model.lifetime.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = _search_scheduler(optimizer, cfg) if tune else None
+    if hasattr(cfg, "aux_variant"):
+        # A3 tracks the same strict improvement in validation L_R as early stopping.
+        scheduler = build_scheduler(optimizer, cfg, plateau_threshold=0.)
     generator = torch.Generator().manual_seed(cfg.train_seed)
     # The CUDA probe chooses a divisor of the logical batch size.
     size = min(cfg.batch_size, cfg.micro_batch_size) if tune else cfg.batch_size

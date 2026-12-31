@@ -121,7 +121,7 @@ def _adamw(parameters, args):
     return torch.optim.AdamW(parameters, lr=args.lr, weight_decay=args.weight_decay)
 
 
-def build_scheduler(optimizer, args, *, steps_per_epoch=1):
+def build_scheduler(optimizer, args, *, steps_per_epoch=1, plateau_threshold=1e-4):
     name = args.lr_scheduler.lower()
     if name == "none":
         return None
@@ -131,6 +131,7 @@ def build_scheduler(optimizer, args, *, steps_per_epoch=1):
             mode="min",
             factor=args.lr_decay_factor,
             patience=args.lr_patience,
+            threshold=plateau_threshold,
             min_lr=args.min_lr,
         )
     if name == "cosine":

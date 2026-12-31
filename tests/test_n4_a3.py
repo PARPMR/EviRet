@@ -7,6 +7,7 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 if os.name == "nt":
     os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
@@ -16,6 +17,7 @@ import pandas as pd
 import torch
 from torch import nn
 
+import run_n4_a3
 from retention_moe.analysis.n4_a3 import METRICS, summarize_seeds
 from retention_moe.cfp_hi.features import Measurements
 from retention_moe.cfp_hi.weak_labels import weak_labels
@@ -23,6 +25,7 @@ from retention_moe.models.retnet.model import N4A2C, N4A3
 from retention_moe.statistics.bfre import FEATURES
 from retention_moe.training.hi import HIEpoch, auxiliary_gradient, hi_loss
 from retention_moe.training.optimization import save_json
+from retention_moe.training.taskwise import train_n4_lifetime
 
 
 class LabelTests(unittest.TestCase):
@@ -174,6 +177,71 @@ class ModelTests(unittest.TestCase):
                         torch.testing.assert_close(before[key], pred[key], rtol=0., atol=0.)
 
 
+class SchedulerTests(unittest.TestCase):
+    def test_cli_keeps_fixed_paths_and_separates_scheduled_runs(self):
+        with TemporaryDirectory() as tmp:
+            for schedule in ("none", "plateau", "cosine"):
+                args = ["run_n4_a3.py", "--seed", "42", "--variant", "cfp", "--output-root", tmp]
+                root = Path(tmp).resolve()
+                if schedule != "none":
+                    args.extend(["--lr-scheduler", schedule])
+                    root /= f"lr-{schedule}"
+                with patch("sys.argv", args), patch.object(run_n4_a3, "run_experiment") as run:
+                    run_n4_a3.main()
+                _, directory, _, _, _, settings, command = run.call_args.args
+                self.assertEqual(directory, root / "N4-A3-CFP/seed_42")
+                self.assertEqual(settings["lr_scheduler"], schedule)
+                self.assertIn(f"--lr-scheduler {schedule}", command)
+                self.assertIn(f'--output-root "{Path(tmp).resolve()}"', command)
+                with patch("sys.argv", args + ["--plot-only"]), patch.object(run_n4_a3, "replot_experiment") as plot:
+                    run_n4_a3.main()
+                self.assertEqual(plot.call_args.args[1], directory)
+
+    def test_epoch_rates_use_full_validation_loss_and_restore_best(self):
+        class TinyA3(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.grid = torch.zeros(1)
+                self.lifetime = nn.ModuleDict(dict(shared=nn.Linear(1, 1), readouts=nn.Linear(1, 1),
+                                                  hi_head=nn.Sequential(nn.Linear(1, 1), nn.Sigmoid())))
+                self.validated = []
+
+            def forward(self, batch, summarize):
+                hidden = self.lifetime.shared(batch["history"])
+                a = self.lifetime.readouts(hidden).ravel()
+                if self.training:
+                    return dict(a=a, c=a * 0., gate_penalty=a * 0., q=self.lifetime.hi_head(hidden).ravel())
+                self.validated.append(self.lifetime.readouts.weight.detach().clone())
+                # Only the gate penalty improves at epoch 2. NLL and CRPS stay constant.
+                gate = .5 if len(self.validated) == 1 else .49
+                return dict(a=a * 0., c=a * 0., gate_penalty=a * 0. + gate)
+
+            def scores(self, out, batch):
+                return dict(nll=2. + out["a"].square(), crps_h=out["a"] * 0. + 25.)
+
+        settings = json.loads((run_n4_a3.ROOT / "configs/n4_a3.json").read_text())
+        settings.update(epochs=10, patience=6, batch_size=1, train_seed=42, weight_decay=.001, aux_variant="full")
+        cfg = SimpleNamespace(**settings)
+        sample = dict(history=torch.ones(1), weight=1., hi=0., hi_valid=True, device_index=0, anchor_time_h=1.)
+        for schedule in ("none", "plateau", "cosine"):
+            cfg.lr_scheduler = schedule
+            model = TinyA3()
+            with TemporaryDirectory() as tmp:
+                train_n4_lifetime(model, [sample, sample], [sample], cfg, Path(tmp), log_every=0)
+                log = json.loads((Path(tmp) / "training.json").read_text())
+            self.assertEqual(log["best_epoch"], 2)
+            self.assertEqual(len(log["history"]), 8)
+            torch.testing.assert_close(model.lifetime.readouts.weight, model.validated[1])
+            rates = [item["lr"] for item in log["history"]]
+            if schedule == "plateau":
+                self.assertEqual(rates, [cfg.lr] * 6 + [cfg.lr * .5] * 2)
+            elif schedule == "cosine":
+                phase = np.pi * np.arange(8) / cfg.epochs
+                np.testing.assert_allclose(rates, cfg.min_lr + (cfg.lr - cfg.min_lr) * (1 + np.cos(phase)) / 2)
+            else:
+                self.assertEqual(rates, [cfg.lr] * 8)
+
+
 class SummaryTests(unittest.TestCase):
     seeds = (42, 44, 45, 46, 47)
 
@@ -248,6 +316,33 @@ class SummaryTests(unittest.TestCase):
             save_json(folder / "config.json", dict(config, smoke="all"))
             with self.assertRaisesRegex(ValueError, "formal"):
                 summarize_seeds(root, self.seeds, baseline)
+
+    def test_summary_accepts_legacy_fixed_runs_and_rejects_mixed_schedules(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            root = Path(tmp)
+            baseline = root / "N4-A2C"
+            configs = []
+            for i, seed in enumerate(self.seeds[:2]):
+                self.make_run(root, seed, i, "baseline", "A2C")
+                for variant, name in N4A3.variants.items():
+                    self.make_run(root, seed, i, variant, name)
+                    configs.append(root / f"N4-{name}/seed_{seed}/config.json")
+
+            def set_policy(path, policy, patience=3):
+                data = json.loads(path.read_text())
+                data["n4"].update(lr_scheduler=policy, lr_patience=patience, lr_decay_factor=.5, min_lr=3e-6)
+                save_json(path, data)
+
+            set_policy(configs[0], "none")
+            summarize_seeds(root, self.seeds[:2], baseline)
+            for path in configs:
+                set_policy(path, "plateau")
+            summarize_seeds(root, self.seeds[:2], baseline, lr_scheduler="plateau")
+            with self.assertRaisesRegex(ValueError, "lr_scheduler"):
+                summarize_seeds(root, self.seeds[:2], baseline, lr_scheduler="cosine")
+            set_policy(configs[-1], "plateau", patience=8)
+            with self.assertRaisesRegex(ValueError, "scheduler settings"):
+                summarize_seeds(root, self.seeds[:2], baseline, lr_scheduler="plateau")
 
 
 if __name__ == "__main__":

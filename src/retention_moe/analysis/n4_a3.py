@@ -21,7 +21,7 @@ def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _paired_split(folders, seed):
+def _paired_split(folders, seed, lr_scheduler):
     baseline = _read(folders["A2C"] / "config.json")
     info = _read(folders["A2C"] / "A0" / "split_info.json")
     split = info["device_split"]
@@ -34,9 +34,17 @@ def _paired_split(folders, seed):
         if name != "A2C":
             if N4A3.variants[settings.pop("aux_variant")] != name:
                 raise ValueError(f"{folder}: mismatched ablation.")
+            # Older fixed-rate runs have no N4 scheduler fields. The archived seed
+            # configuration describes the frozen model, not the A3 optimizer.
+            if settings.pop("lr_scheduler", "none") != lr_scheduler:
+                raise ValueError(f"{folder}: expected lr_scheduler={lr_scheduler}.")
             extra = {k: settings.pop(k) for k in ("hi_window_h", "hi_tau_h", "aux_rho")}
+            for key in ("min_lr", "lr_patience", "lr_decay_factor"):
+                value = settings.pop(key, None)
+                if lr_scheduler == "plateau" or (lr_scheduler == "cosine" and key == "min_lr"):
+                    extra[key] = value
             if auxiliary is not None and extra != auxiliary:
-                raise ValueError(f"{folder}: auxiliary settings differ.")
+                raise ValueError(f"{folder}: auxiliary or scheduler settings differ.")
             auxiliary = extra
         if (settings != baseline["n4"] or settings["rate_only"]
                 or any(config[k] != baseline[k] for k in ("seed_config", "fractions"))):
@@ -118,11 +126,12 @@ def paired_results(averages):
     return pd.concat(deltas, ignore_index=True), pd.DataFrame(summaries)
 
 
-def _write_report(output, models, pairs):
+def _write_report(output, models, pairs, lr_scheduler):
     def score(row, metric):
         return f"{row[metric + '_mean']:.2f} ± {row[metric + '_std']:.2f}"
 
     lines = [f"# N4-A3 · {output.name}", "",
+             f"三个 A3 变体的学习率策略为 `{lr_scheduler}`，A2C 使用固定学习率。", "",
              "各器件与各划分分别等权。下表按划分报告均值 ± 样本标准差，单位为小时。", "",
              "| 模型 | RUL MAE | CRPS | RMSE | Late MAE | Bias | 器件绝对偏差 |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
@@ -139,7 +148,7 @@ def _write_report(output, models, pairs):
     (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def summarize_seeds(root, seeds, a2c_root):
+def summarize_seeds(root, seeds, a2c_root, *, lr_scheduler="none"):
     tables = {"val": [], "test": []}
     diagnostics = []
     settings = None
@@ -147,9 +156,9 @@ def summarize_seeds(root, seeds, a2c_root):
         subdir = f"seed_{seed}"
         folders = {"A2C": a2c_root / subdir}
         folders.update({v: root / f"N4-{v}" / subdir for v in N4A3.variants.values()})
-        split, current = _paired_split(folders, seed)
+        split, current = _paired_split(folders, seed, lr_scheduler)
         if settings is not None and settings != current:
-            raise ValueError("Lifetime or auxiliary settings differ across seeds.")
+            raise ValueError("Lifetime, auxiliary or scheduler settings differ across seeds.")
         settings = current
         _match_anchors(folders, split)
         for variant, folder in folders.items():
@@ -170,6 +179,6 @@ def summarize_seeds(root, seeds, a2c_root):
         models = write_summary([per_seed], output, display=("mae_h", "crps_h", "late_mae_h", "abs_bias_h"))
         deltas.to_csv(output / "paired_deltas.csv", index=False)
         summary.to_csv(output / "paired_summary.csv", index=False)
-        _write_report(output, models, summary)
+        _write_report(output, models, summary, lr_scheduler)
         print(summary[["variant", "reference", "mae_h_mean", "mae_h_improved", "crps_h_mean",
                        "crps_h_improved", "pareto_splits", "pareto_on_means"]].to_string(index=False))
